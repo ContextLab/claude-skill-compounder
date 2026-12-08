@@ -358,6 +358,7 @@ only there, so on Linux with bash the ones marked zsh or macOS do nothing:
 | `proposal-ships-the-working-fix` | everywhere | recalled when a fix that works locally is proposed upstream or to a shared pool: the proposal ships the working form (a hook stays a hook), not a softer reminder |
 | `gemini-via-agy-cli` | everywhere | stops a call to the `gemini` CLI, which exits at login with IneligibleTierError; the Antigravity CLI `agy` takes its place |
 | `verify-transient-before-waiting` | everywhere | recalled when a failure looks transient and the plan is to rerun, retry or wait: a rerun counts only if it passes, so what the failure depends on is tested first |
+| `research-after-repeated-failure` | everywhere | After two or three failed attempts at one goal, start a background research subagent to find an existing solution before trying another variant. |
 
 `compound list` shows them with the rest. One that does not apply on your machine is
 flagged `not here`.
