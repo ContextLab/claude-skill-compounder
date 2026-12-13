@@ -562,7 +562,8 @@ ENVIRONMENT
     COMPOUND_CLAUDE_DIR  the Claude Code directory (default ~/.claude)
     COMPOUND_PROJECT     the project root, overriding git
     COMPOUND_NOW         pins the clock: epoch seconds or an ISO 8601 time
-    COMPOUND_CHECK_BUDGET_MS  wall-clock budget of one `check`, default 500
+    COMPOUND_CHECK_BUDGET_MS  milliseconds one `check` spends matching, counted once the lessons
+                              are loaded, default 500
     COMPOUND_RECUR_LIMIT recurrences before a lesson is ineffective (default 2)
     COMPOUND_INSIGHTS_DAYS  days between runs of /insights (default 7; 0 turns them off)
     COMPOUND_INSIGHTS_MIN_SESSIONS  sessions in the log before a run is due (default 25, at least 1)
@@ -6061,7 +6062,6 @@ def run_guards(guards, text, deadline, shell=False):
 
 def cmd_check(args=None, count=False):
     count = count or bool(getattr(args, "guards", False))
-    began = time.monotonic()
     raw = read_stdin()
     try:
         call = json.loads(raw)
@@ -6098,7 +6098,11 @@ def cmd_check(args=None, count=False):
         # pattern in a repository that is slow on this call cannot use up the time theirs
         # need. What is printed keeps the listing's order.
         order = sorted(range(len(guarded)), key=lambda index: guarded[index]["level"] == "project")
-        hits, unfinished, never = run_guards([guarded[index]["match"] for index in order], text, began + budget,
+        # The budget is for matching (and the probes after it), so it starts here, once the
+        # lessons are read and compiled: loading them scales with the store and with how
+        # busy the machine is, and charged to the budget it left no time to test any guard.
+        deadline = time.monotonic() + budget
+        hits, unfinished, never = run_guards([guarded[index]["match"] for index in order], text, deadline,
                                              shell=tool == "Bash" and isinstance(payload, dict))
         hits, unfinished, never = ([order[index] for index in found] for found in (hits, unfinished, never))
         # See "Several guards on one call": no guard yields to another. Every guard in
@@ -6110,7 +6114,7 @@ def cmd_check(args=None, count=False):
         if tool == "Bash" and isinstance(payload, dict):
             where = call.get("cwd") if isinstance(call.get("cwd"), str) and os.path.isdir(call["cwd"]) else None
             for index, item in enumerate(guarded):
-                if item["probe"] and where is not None and time.monotonic() < began + budget:
+                if item["probe"] and where is not None and time.monotonic() < deadline:
                     try:
                         words = PROBES[item["probe"]](text, where)
                     except Exception:  # a probe that cannot read the call says nothing
