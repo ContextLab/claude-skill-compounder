@@ -307,6 +307,32 @@ class CheckNeverHangsTest(Case):
         self.assertEqual(row["status"], "WARN")
         self.assertIn("slow-guard", self.box.run("status").stdout.split("Open")[1])
 
+    def test_the_budget_is_for_matching_not_for_loading_the_store(self):
+        """COMPOUND_CHECK_BUDGET_MS is the time `check` spends matching patterns. Reading and
+        compiling the lessons comes before it and is not charged to it: a store that takes
+        longer to load than the budget, on a busy machine or because it is large, still has
+        every guard tested. Each guard here matches in microseconds."""
+        lessons = os.path.join(self.box.chome, "lessons")
+        for number in range(3000):
+            name = "filler-%04d" % number
+            self.box.write_lesson(os.path.join(lessons, name), name, "Use when testing.", "Filler.\n",
+                                  'match: ["\\\\bfiller%04d\\\\b"]\n' % number)
+        self.box.write_lesson(os.path.join(lessons, "zz-needle"), "zz-needle", "Use when testing.", "Needle.\n",
+                              'match: ["\\\\bneedle\\\\b"]\n')
+        budget = 100
+        proc, took = self.check("echo needle", COMPOUND_CHECK_BUDGET_MS=budget)
+        self.assertExit(proc, 0)
+        no_traceback(self, proc)
+        data = json.loads(proc.stdout)
+        print("\n  check on 3001 lessons: %.0f ms wall, budget %d ms, output keys %s, unchecked %d" % (
+            took * 1000, budget, sorted(data), len(data.get("unchecked", []))))
+        self.assertGreater(took * 1000, 2 * budget,
+                           "the store loaded faster than the budget, so this test tests nothing; make it larger")
+        self.assertEqual([hit["name"] for hit in data["hits"]], ["zz-needle"], data.get("error"))
+        self.assertNotIn("timed_out", data)
+        self.assertNotIn("unchecked", data)
+        self.assertFalse([event for event in self.box.read_events() if event["type"] == "error"])
+
     def test_without_a_timeout_the_output_is_hits_alone(self):
         self.slow_store()
         proc, _took = self.check("aab")
