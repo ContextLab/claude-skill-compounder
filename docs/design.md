@@ -429,7 +429,8 @@ measured on the listing was already over that budget before a single lesson was 
 The call is tested against the `match` of every lesson that applies to its tool. On a hit
 the call is refused, with the lesson quoted as the reason, once for the call's own text
 per lesson: the same call sent again runs, and a new call that makes the mistake again is
-refused again. A mistake already made is stopped before it is repeated.
+refused again, up to three refusals a session for one lesson's pattern. A mistake already
+made is stopped before it is repeated.
 
 **Until the session overrides the lesson.** A refused call sent again unchanged, as the
 first call of that tool in that agent loop after the refusal (the `retry` event with
@@ -441,6 +442,21 @@ refused that way: of 206 recalls that came after the lesson's own guard had refu
 session, 124 were of calls the lesson's pattern matches (`zsh-equals-word` 54 of 57,
 `macos-no-timeout` 21 of 25, `zsh-nomatch-glob` 34 of 86), while a refused call was sent
 again unchanged after 16 of 256 refusals (6.2%).
+
+**And at most three times a session.** A pattern reads a command's text and cannot tell a
+call that would have run from one that would not, so each refusal it adds after the first
+few costs a session more than it saves. The third refusal by one lesson's pattern in a
+session (`GUARD_STOPS` in `hooks/render.ts`) says it is the last and puts the same
+override on record; after it the lesson is quoted only beside a failure it describes.
+The count is kept as claims (`count-<n>-<lesson>`), so copies of the mod count together.
+A sure hit is not counted and is never limited. Measured on an event log of 5 to 19
+December 2026, when a pattern had no limit: 1,558 refusals in 19 sessions, 340 of them in
+one session and 116 of those by one lesson; 151 refused calls were sent again unchanged,
+and the session rewrote the rest, whether or not the call would have run. Four lessons
+about a worktree-isolated session made 413 of the refusals, 16 of them in a worktree.
+With no limit the patterns only grew: a lesson recalled after its failure owes a wider
+pattern (see Ineffective), and nothing asked for a narrower one. The message that asks
+for the wider pattern now says what a wider pattern costs.
 
 **Guards match commands, not prose.** A lesson's patterns are tested against the command
 of a Bash call and against nothing else, unless the lesson names other tools in
@@ -1230,7 +1246,7 @@ characters, ending in `…` when it was cut (and then given no period of its own
 ### Once, and only once
 
 A refusal never repeats. Each guard refuses a call's text once (and a lesson's pattern
-refuses nothing more once the session has overridden it), each debt
+refuses nothing more once the session has overridden it or it has refused three calls), each debt
 refuses one stop, each ineffective lesson refuses one stop per session, and each turn is
 asked about lessons once. The mod keeps that record in
 two places: in the running process, which is checked first, and as a directory under
@@ -1480,7 +1496,8 @@ directory called `sk-learn-experiments`. A line already in the log is not rewrit
   quotation. Whether Claude gives it weight is Claude's judgement, as with any file it
   reads in the repository.
 - A guard is advice, not a barrier: it refuses a call once and the call sent again runs,
-  after which that lesson's pattern refuses nothing more in the session. A Bash call that is one simple invocation of the `compound` CLI by the
+  after which that lesson's pattern refuses nothing more in the session, as it does after
+  its third refusal there. A Bash call that is one simple invocation of the `compound` CLI by the
   path the mod runs is not tested against the guards (see "The CLI's own call"). A
   global alias of the shell (`alias -g` in zsh) can rewrite any word of any command,
   that call included; it is the user's own shell configuration.
@@ -1493,7 +1510,7 @@ directory called `sk-learn-experiments`. A line already in the log is not rewrit
 - `compound log` keeps a `counted` or `ineffective` that a `recall` event already
   carries, as it keeps a `ts` and an `id`. The mod sends neither; a process that calls
   `log` itself can say either.
-- A project guard can refuse each call it matches once, until the session overrides it,
+- A project guard can refuse each call it matches once, three calls a session at most and none once the session overrides it,
   and a project pattern
   that is slow on a call costs that call up to `COMPOUND_CHECK_BUDGET_MS`. Both are
   reported (`guard` and `error` events), and `compound rm` removes the lesson.
@@ -1898,7 +1915,8 @@ in a terminal it is dropped at the session's next typed prompt or when the minut
 - **Claims**: `~/.claude/compound/claims/<session id>/`, one empty directory per thing
   the mod did once in that session: `guard-<lesson>-<digest>` (a guard's refusal of a call,
   with the digest of the call's text), `override-<lesson>` (a refused call sent again
-  unchanged: the lesson's pattern refuses nothing more),
+  unchanged, or the pattern's third refusal: the lesson's pattern refuses nothing more),
+  `count-<n>-<lesson>` (one of the pattern's refusals for that lesson, numbered from 1),
   `stop-<call id>` (a stop refused for an owed lesson), `strengthen-<lesson>` (a stop
   refused for an ineffective lesson), `nudge-<turn>` (the question after a long turn), `evidence-<id>` (a stop refused for a
   script that ran),

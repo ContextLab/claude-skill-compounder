@@ -699,7 +699,12 @@ const GUARD_NAMES = 600
 // refusal says how many matched and quotes each once. When a lesson of the user's own and
 // one of the general pool both matched, the last line names `compound disable`, which is
 // how a user keeps only their own.
-export function guardReason(hits: readonly Hit[], cli: string): string {
+//
+// `spent` names the lessons whose pattern has now stopped GUARD_STOPS calls in this session:
+// the refusal says each of them stops nothing more here.
+export const GUARD_STOPS = 3
+
+export function guardReason(hits: readonly Hit[], cli: string, spent: readonly string[] = []): string {
   const named = (h: Hit): string => `${flat(h.name, NAME_CHARS)} (${flat(h.level, 20) || 'unknown'})`
   const quoted = hits.slice(0, GUARD_QUOTED)
   const more = hits.slice(GUARD_QUOTED)
@@ -724,10 +729,13 @@ export function guardReason(hits: readonly Hit[], cli: string): string {
       ? 'If the note applies to this call, adjust it; if not, send the call again and it will run.'
       : 'If a note applies to this call, adjust it; if none does, send the call again and it will run.',
     sure.length > 0
-      ? 'A call that was checked against the files is stopped each time it is written a new way; the same call sent again runs. Any other lesson stops each new call that matches it, until a call it stopped is sent again unchanged: it then stops nothing more in this session.'
-      : 'A lesson stops each new call that matches it; the same call sent again runs, and once a call it stopped is sent again unchanged, it stops nothing more in this session.',
-    cliLine(cli),
+      ? `A call that was checked against the files is stopped each time it is written a new way; the same call sent again runs. Any other lesson stops a new call that matches it at most ${GUARD_STOPS} times in a session, and once a call it stopped is sent again unchanged, it stops nothing more in this session.`
+      : `A lesson stops a new call that matches it at most ${GUARD_STOPS} times in a session; the same call sent again runs, and once a call it stopped is sent again unchanged, it stops nothing more in this session.`,
   )
+  if (spent.length > 0) {
+    out.push(`That was stop ${GUARD_STOPS} of ${GUARD_STOPS} in this session for ${flat(spent.join(', '), GUARD_NAMES)}: ${spent.length === 1 ? 'its pattern stops' : 'their patterns stop'} nothing more here, so the mistake will run if it is made again.`)
+  }
+  out.push(cliLine(cli))
   const shipped = hits.filter(h => h.level === 'general')
   if (shipped.length > 0 && hits.some(h => h.level === 'user')) {
     out.push(
@@ -782,6 +790,7 @@ export function ineffectiveText(name: string, count: number, cli: string, match:
       ...match.slice(0, PATTERNS_SHOWN).map(m => flat(m, PATTERN_CHARS)),
       `Strengthen this lesson now, before going on: rewrite the pattern so it matches that call (and not the right form): ${cli} add --update --name ${shq(name)} --match '<python regex>'`,
       MATCH_TESTS,
+      'A wider pattern also stops every call it matches that would have run. Widen it only to text that always fails; when the failure cannot be told from the text of the command, decline instead and say so.',
       'Or attach a script that does the step the right way (--attach <file>), or rewrite --when.',
     )
   } else {

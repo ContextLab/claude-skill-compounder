@@ -4,7 +4,7 @@ import type { CompoundBand, CompoundBoard, CompoundBusyKind } from '../types'
 import { isOff, isQuiet, knobsFrom, type Knobs } from './knobs'
 import { fixPrompt, parseFix, parseRecall, parseReuse, recallPrompt, reusePrompt } from './judge'
 import {
-  bareRetry, betweenLine, BUDGET, callText, candidateText, captureContext, changesStore, cliCall, digest, errorKey, errorReport, errorStatus, FIX_ATTEMPTS, guarded, guardReason, mentionsCli, ranBetween,
+  bareRetry, betweenLine, BUDGET, callText, candidateText, captureContext, changesStore, cliCall, digest, errorKey, errorReport, errorStatus, FIX_ATTEMPTS, guarded, guardReason, GUARD_STOPS, mentionsCli, ranBetween,
   sameCall, soleCli, soleCliShape,
   heldStep, indexContext, inputOf, isCommand, judged, knownContext, mayRunScript, newsKey, owedStatus, promotedText, ranOut, recallContext, refusal, repeatDue, repeatRecallContext, repeatKey, repeatStatus, reportsEvents, reusable,
   resembles, reuseContext, reuseStatus, ruleRefusal, shellError, shellFailure, stopDebt, stopEvidence, stopNudge, stopStrengthen, storeNews, toast, turnAfterCall, turnAfterPrompt, turnAfterStop, typedByUser,
@@ -146,6 +146,9 @@ const commands = new Set<string>()
 const failures = new Map<string, Failure[]>()
 // What this process has already done once, as `<session>\0<key>`: the first check of every claim.
 const claimed = new Set<string>()
+// How many calls each lesson's pattern has refused, per session (`<session>\0<lesson>`),
+// as far as this copy knows: where the count on disk is read from.
+const stops = new Map<string, number>()
 // Failures that are logged once per session however often they repeat, as `<session>\0<where>`.
 const failedOnce = new Set<string>()
 // How many failure reports each session has been given.
@@ -818,6 +821,23 @@ async function firstTime($: EngineInterface, sid: string, key: string): Promise<
   return (await claim($, sid, key)) !== 'taken'
 }
 
+// A pattern's refusals are counted per session and lesson, and the count is kept as claims
+// (`count-<n>-<lesson>`) so that copies of the mod count together: whichever copy refused
+// takes the next number that is free. The refusal that takes number GUARD_STOPS is the
+// last: the lesson's override goes on record, and its pattern refuses nothing more in the
+// session. True when this refusal was that one.
+async function lastStop($: EngineInterface, sid: string, name: string): Promise<boolean> {
+  const key = `${sid}\u0000${name}`
+  let n = (stops.get(key) ?? 0) + 1
+  for (; n < GUARD_STOPS; n += 1) {
+    if (await firstTime($, sid, `count-${n}-${name}`)) break
+  }
+  stops.set(key, Math.min(n, GUARD_STOPS))
+  if (n < GUARD_STOPS) return false
+  await firstTime($, sid, `override-${name}`)
+  return true
+}
+
 // For a refusal: act only when the claim is on record, and not when `unless` is.
 async function mayRefuse($: EngineInterface, sid: string, key: string, unless?: string): Promise<boolean> {
   return (await claim($, sid, key, unless)) === 'mine'
@@ -1226,9 +1246,15 @@ async function guard($: EngineInterface, sid: string, loop: string, tool: string
   // `watched`: this loop's next call of the tool is logged as a `retry` event.
   for (const h of fresh) await log($, { type: 'guard', lesson: h.name, tool, text, ms, watched: true })
   refusedCalls.set(`${loop}:${tool}`, { lessons: fresh.map(h => h.name), patterns: fresh.filter(h => h.sure !== true).map(h => h.name), text: whole })
+  // A pattern cannot tell a call that would have run from one that would not, so it gets
+  // GUARD_STOPS refusals in a session and no more. A sure hit is not counted.
+  const spent: string[] = []
+  for (const h of fresh) {
+    if (h.sure !== true && (await lastStop($, sid, h.name))) spent.push(h.name)
+  }
   $.ui.status(`guard ${first.name}`)
   await paint($, (band, now) => noted(band, 'guard', fresh.length > 1 ? `${first.name} +${fresh.length - 1}` : first.name, now, `${tool === 'Bash' ? '' : `${tool} `}${oneLine(redact(text), 60)}`))
-  return guardReason(fresh, await cliPath($))
+  return guardReason(fresh, await cliPath($), spent)
 }
 
 // What a loop did with a tool after a guard refused its call: one `retry` event for the

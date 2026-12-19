@@ -42,11 +42,21 @@ sent again unchanged, which sessions rarely do: they rewrite the call instead.
 
 These six made 856 of the 1,558 stops.
 
+## Decided and built
+
+The user chose a cap: a lesson's pattern refuses at most three calls a session
+(`GUARD_STOPS` in `hooks/render.ts`), then its override goes on record. Probe hits are
+not counted. The count is kept as claims (`count-<n>-<lesson>`). The message that asks
+for a wider pattern now says what a wider pattern costs. Tests: two in
+`hooks/probe.test.ts`; `docs/design.md` section 2 has the measurement.
+
 ## Open
 
-- No change to the package yet. The decision is how the mod should limit a pattern's
-  stops (a cap per session, a "noisy" flag, what the strengthen message says).
+- A "noisy" flag in `status` was part of the chosen option and is not built: the log has
+  no honest sign that a stop was wrong except a call sent again unchanged, and sessions
+  mostly rewrite instead.
 - `status` FAIL duplicates: `gemini-via-agy-cli` (the user's copy says more than the
   shipped one) and `verify-transient-before-waiting` (differs by the origin line only).
   `compound update` drops such copies; it was not run from a development session.
-- The three lessons marked "not judged" above.
+- Not judged: rm-glob-after-cd-denied, expected-absence-or-true,
+  pgrep-pattern-matches-own-shell.
