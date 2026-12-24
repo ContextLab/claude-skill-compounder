@@ -4,10 +4,10 @@ import type { CompoundBand, CompoundBoard, CompoundBusyKind } from '../types'
 import { isOff, isQuiet, knobsFrom, type Knobs } from './knobs'
 import { fixPrompt, parseFix, parseRecall, parseReuse, recallPrompt, reusePrompt } from './judge'
 import {
-  bareRetry, betweenLine, BUDGET, callText, candidateText, captureContext, changesStore, cliCall, digest, errorKey, errorReport, errorStatus, FIX_ATTEMPTS, guarded, guardReason, GUARD_STOPS, mentionsCli, ranBetween,
+  askAgainAfter, bareRetry, betweenLine, BUDGET, callText, candidateText, captureContext, changesStore, cliCall, digest, errorKey, errorReport, errorStatus, FIX_ATTEMPTS, guarded, guardReason, GUARD_STOPS, mentionsCli, ranBetween,
   sameCall, soleCli, soleCliShape,
   heldStep, indexContext, inputOf, isCommand, judged, knownContext, mayRunScript, newsKey, owedStatus, promotedText, ranOut, recallContext, refusal, repeatDue, repeatRecallContext, repeatKey, repeatStatus, reportsEvents, reusable,
-  resembles, reuseContext, reuseStatus, ruleRefusal, shellError, shellFailure, stopDebt, stopEvidence, stopNudge, stopStrengthen, storeNews, toast, turnAfterCall, turnAfterPrompt, turnAfterStop, typedByUser,
+  resembles, reuseContext, reuseStatus, ruleRefusal, shellError, shellFailure, stopDebt, stopEvidence, stopNudge, stopStrengthen, stallsAllowed, storeNews, toast, turnAfterCall, turnAfterPrompt, turnAfterStop, typedByUser,
   insightContext, unsettledContext, usedStatus, userOrigin,
   type Failure, type Held, type Repeat, type Turn,
 } from './render'
@@ -74,8 +74,9 @@ import {
 // EVERY CLI CALL HAS A BUDGET (./render BUDGET): 1.5 s for the check a tool call waits
 // for, 2 s for anything else on a tool-call or stop path, 5 s at a typed prompt. Before a
 // tool call the mod makes ONE call, `check`, and no listing. A subcommand that ran out of
-// time is not called again until the next typed prompt (`stalled`), so a slow CLI costs a
-// turn one budget per subcommand and not one per tool call. Every failure of the mod itself is
+// time (`check`: twice in a row) is not called again until the next typed prompt
+// (`stalled`), so a slow CLI costs a turn one budget per subcommand, two for `check`, and
+// not one per tool call. Every failure of the mod itself is
 // caught, logged as an `error`, and told to Claude at the next typed prompt. Lesson text is
 // only ever shown to Claude as a quotation (./render), never as the mod's own instruction.
 // COMPOUND_OFF=1 switches all of it off.
@@ -133,7 +134,8 @@ const BOARD = atom({ plugin: 'compound', key: 'board' } as const, null)
 const VIEW = atom({ plugin: 'compound', key: 'pane' } as const, null)
 
 type Ran = { code: number; stdout: string; stderr: string }
-type Reply = { text: string | undefined; ms: number; reason: string }
+// `tries`: how many times the question was put, when more than once.
+type Reply = { text: string | undefined; ms: number; reason: string; tries?: number }
 // What a claim answers. `mine`: this instance acts. `taken`: it was already done in this
 // session. `unusable`: the record on disk cannot be made, so nothing is known across copies.
 type Claim = 'mine' | 'taken' | 'unusable'
@@ -155,7 +157,7 @@ const failedOnce = new Set<string>()
 const reports = new Map<string, number>()
 // The subcommands that ran out of time in a session's current turn. None of them is
 // called again until the next typed prompt starts a turn.
-const stalled = new Map<string, Set<string>>()
+const stalled = new Map<string, Map<string, number>>()
 // The sessions whose last `check` said that no lesson carries a pattern: nothing can hit,
 // so no call is made before a tool call. Forgotten at each typed prompt and whenever the
 // session runs a CLI command that changes the store.
@@ -268,8 +270,8 @@ async function knobs($: EngineInterface): Promise<Knobs> {
 // through when they are set. `project` runs it as another project. A call that is not
 // `counted` (the pane's own reads) neither marks its subcommand as out of time nor is
 // skipped for it. `timeoutMs` is its
-// budget: past it the child is killed, the answer is TIMED_OUT, and the subcommand is not
-// started again in this turn (SKIPPED). Never rejects: a child that could not start is
+// budget: past it the child is killed and the answer is TIMED_OUT. A subcommand that did so
+// `stallsAllowed` times in a row is not started again in this turn (SKIPPED). Never rejects: a child that could not start is
 // NOT_STARTED with the reason as its stderr.
 async function spawn($: EngineInterface, args: readonly string[], stdin?: string, project?: string, timeoutMs: number = BUDGET.call, counted = true): Promise<Ran> {
   const verb = args[0] ?? ''
@@ -277,7 +279,7 @@ async function spawn($: EngineInterface, args: readonly string[], stdin?: string
   let began = 0
   try {
     sid = await $.session.id()
-    if (counted && stalled.get(sid)?.has(verb) === true) {
+    if (counted && (stalled.get(sid)?.get(verb) ?? 0) >= stallsAllowed(verb)) {
       return { code: SKIPPED, stdout: '', stderr: `compound ${verb} ran out of time earlier in this turn and is not called again in it` }
     }
     const env: Record<string, string> = { CLAUDE_CODE_SESSION_ID: sid }
@@ -291,11 +293,14 @@ async function spawn($: EngineInterface, args: readonly string[], stdin?: string
     const cwd = await projectRoot($)
     began = Date.now()
     const done = await $.process.run(argv, { cwd, env, timeoutMs, ...(stdin === undefined ? {} : { stdin }) })
+    if (counted) stalled.get(sid)?.delete(verb)
     return { code: done.exitCode, stdout: done.stdout, stderr: done.stderr }
   } catch (err) {
     if (began > 0 && ranOut(Date.now() - began, timeoutMs)) {
-      if (counted && sid !== '') stalled.set(sid, (stalled.get(sid) ?? new Set<string>()).add(verb))
-      return { code: TIMED_OUT, stdout: '', stderr: `compound ${verb} did not answer within ${timeoutMs} ms and was stopped; it is not called again in this turn` }
+      const late = (stalled.get(sid)?.get(verb) ?? 0) + 1
+      if (counted && sid !== '') stalled.set(sid, (stalled.get(sid) ?? new Map<string, number>()).set(verb, late))
+      const left = counted && late >= stallsAllowed(verb) ? '; it is not called again in this turn' : ''
+      return { code: TIMED_OUT, stdout: '', stderr: `compound ${verb} did not answer within ${timeoutMs} ms and was stopped${left}` }
     }
     return { code: NOT_STARTED, stdout: '', stderr: said(err) }
   }
@@ -723,18 +728,53 @@ function forgetInventory(sid: string): void {
 // the milliseconds the call took. What the question led to (a `reuse`, a `recall`, a
 // `capture`) is logged where it happens.
 async function ruled($: EngineInterface, moment: 'reuse' | 'recall' | 'fix', verdict: string, reply: Reply, more: Record<string, unknown> = {}): Promise<void> {
-  await log($, { type: 'judge', moment, verdict, ms: reply.ms, ...more })
+  await log($, { type: 'judge', moment, verdict, ms: reply.ms, ...(reply.tries === undefined ? {} : { tries: reply.tries }), ...more })
 }
 
 // One question to the judge model, bounded by COMPOUND_JUDGE_TIMEOUT. Never rejects.
+//
+// Some model calls hang: they answer at no limit, while one made beside them is answered. So
+// a question that is still open after `askAgainAfter` is put a second time, beside the first,
+// and the first answer of the two is taken; the other call is cut. Both end at the one limit,
+// so nothing waits longer than it did. A call that fails outright did not hang, and is not
+// repeated.
 async function ask($: EngineInterface, prompt: string, k: Knobs): Promise<Reply> {
   const began = Date.now()
+  const limit = k.judgeTimeoutMs
+  const wait = askAgainAfter(limit)
+  const stop = new AbortController()
+  let again = false
+  const put = async (timeoutMs: number): Promise<Reply> => {
+    try {
+      const r = await $.model.complete({ model: k.model, prompt, timeoutMs, maxTokens: 400 }, { signal: stop.signal })
+      if (r.isAnswered) return { text: r.text, ms: Date.now() - began, reason: '' }
+      return { text: undefined, ms: Date.now() - began, reason: r.reason === 'aborted' ? `no answer within ${limit / 1000} s${again ? ', asked twice' : ''}` : r.reason }
+    } catch (err) {
+      return { text: undefined, ms: Date.now() - began, reason: said(err) }
+    }
+  }
+  let timer: Timer | undefined
   try {
-    const r = await $.model.complete({ model: k.model, prompt, timeoutMs: k.judgeTimeoutMs, maxTokens: 400 })
-    if (r.isAnswered) return { text: r.text, ms: Date.now() - began, reason: '' }
-    return { text: undefined, ms: Date.now() - began, reason: r.reason === 'aborted' ? `no answer within ${k.judgeTimeoutMs / 1000} s` : r.reason }
-  } catch (err) {
-    return { text: undefined, ms: Date.now() - began, reason: said(err) }
+    const first = put(limit)
+    const second = new Promise<Reply>(resolve => {
+      try {
+        timer = $.clock.after(wait, () => {
+          again = true
+          void put(limit - wait).then(resolve)
+        })
+      } catch {
+        // No timer, no second call: the first one stands alone.
+      }
+    })
+    let reply = await Promise.race([first, second])
+    if (again && reply.text === undefined) {
+      const both = await Promise.all([first, second])
+      reply = both.find(r => r.text !== undefined) ?? both[0]
+    }
+    return again ? { ...reply, tries: 2 } : reply
+  } finally {
+    timer?.cancel()
+    stop.abort()
   }
 }
 
@@ -801,19 +841,48 @@ async function claim($: EngineInterface, sid: string, key: string, unless?: stri
       await failOnce($, sid, 'claim', 'no home directory is known, so there is nowhere to keep the claims; nothing is refused in this session')
       return 'unusable'
     }
-    if (!sweptClaims) {
-      sweptClaims = true
-      await $.process.run([SH, '-c', SWEEP_SH, 'sh', root, String(CLAIMS_KEPT_DAYS)], { timeoutMs: BUDGET.claim })
+    const args = [`${root}/${safe(sid)}`, safe(key), ...(unless === undefined ? [] : [safe(unless)])]
+    let ran = await claimTry($, args)
+    const stopped = ran === undefined
+    if (ran === undefined) ran = await claimTry($, args)
+    sweepClaims($, sid, root)
+    if (ran === undefined) {
+      await failOnce($, sid, 'claim', `the claim was not made within ${BUDGET.claim} ms, twice; what needed it was not refused`, 'timeout')
+      return 'unusable'
     }
-    const ran = await $.process.run([SH, '-c', CLAIM_SH, 'sh', `${root}/${safe(sid)}`, safe(key), ...(unless === undefined ? [] : [safe(unless)])], { timeoutMs: BUDGET.claim })
     if (ran.exitCode === 0) return 'mine'
-    if (ran.exitCode === 1) return 'taken'
-    await failOnce($, sid, 'claim', `${ran.stderr.trim() || `exit ${ran.exitCode}`}; the claims directory is unusable, so nothing is refused in this session`)
+    // Found made after a try that was stopped: by that try or by another copy, nobody knows.
+    if (ran.exitCode === 1) return stopped ? 'unusable' : 'taken'
+    await failOnce($, sid, 'claim', `${ran.stderr.trim() || `exit ${ran.exitCode}`}; the claims directory is unusable, so nothing is refused while this lasts`)
     return 'unusable'
   } catch (err) {
-    await failOnce($, sid, 'claim', `${said(err)}; the claims directory is unusable, so nothing is refused in this session`)
+    await failOnce($, sid, 'claim', `${said(err)}; the claims directory is unusable, so nothing is refused while this lasts`)
     return 'unusable'
   }
+}
+
+// One try at a claim: what the shell answered, or undefined when it was stopped at its
+// budget. It runs from `/`, since every path it is given is absolute and the session's own
+// directory may be gone (a removed worktree), where no child can be started.
+async function claimTry($: EngineInterface, args: readonly string[]): Promise<{ exitCode: number; stderr: string } | undefined> {
+  const began = Date.now()
+  try {
+    return await $.process.run([SH, '-c', CLAIM_SH, 'sh', ...args], { cwd: '/', timeoutMs: BUDGET.claim })
+  } catch (err) {
+    if (ranOut(Date.now() - began, BUDGET.claim)) return undefined
+    throw err
+  }
+}
+
+// The sweep of old claims, once per process, behind the claim that came first: nothing
+// waits for it, and what goes wrong with it costs no claim.
+function sweepClaims($: EngineInterface, sid: string, root: string): void {
+  if (sweptClaims) return
+  sweptClaims = true
+  void $.process
+    .run([SH, '-c', SWEEP_SH, 'sh', root, String(CLAIMS_KEPT_DAYS)], { cwd: '/', timeoutMs: BUDGET.sweep })
+    .catch(err => failOnce($, sid, 'claim.sweep', `${said(err)}; claims of old sessions were not removed`))
+    .catch(() => undefined)
 }
 
 // For anything that is not a refusal: act unless it is known to be done already.
@@ -1180,8 +1249,8 @@ async function guard($: EngineInterface, sid: string, loop: string, tool: string
   if (applies !== undefined && !applies.has(tool)) return undefined
   const began = Date.now()
   // The call waits for this child, so it gets a short time. A check that does not answer,
-  // or fails, is killed and the call runs: the guard fails open, and `check` is not
-  // called again in this turn.
+  // or fails, is killed and the call runs: the guard fails open. The next call is checked
+  // again, unless two checks in a row did not answer: then `check` rests until a prompt.
   // The band's spinner shows only for a check slow enough to notice: a fast one changes
   // no state and adds nothing to the call.
   checks += 1
@@ -1213,8 +1282,14 @@ async function guard($: EngineInterface, sid: string, loop: string, tool: string
     }
   }
   if (ran.code === SKIPPED) return undefined
+  if (ran.code === TIMED_OUT) {
+    // One late check costs its own call the guard; a second in a row costs the turn's.
+    const off = (stalled.get(sid)?.get('check') ?? 0) >= stallsAllowed('check')
+    await failOnce($, sid, 'guard.check', `${why(ran)}; ${off ? 'the calls of this turn run unguarded from here' : 'that call ran unguarded, and the next one is checked'}`, off ? 'off' : 'late')
+    return undefined
+  }
   if (ran.code !== 0) {
-    await failOnce($, sid, 'guard.check', `${ran.code === TIMED_OUT ? '' : 'compound check: '}${why(ran)}; calls run unguarded while this lasts`)
+    await failOnce($, sid, 'guard.check', `compound check: ${why(ran)}; calls run unguarded while this lasts`)
     return undefined
   }
   if (parseGuards(ran.stdout) === 0) noGuards.add(sid)

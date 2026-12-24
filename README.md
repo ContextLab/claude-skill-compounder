@@ -544,7 +544,7 @@ These are the ones you are likely to change.
 | `COMPOUND_INSIGHTS_TIMEOUT` | 900 | seconds a run of `/insights` is given before it is stopped, with the outcome `timeout` |
 | `COMPOUND_SHELL` | the file name of `CLAUDE_CODE_SHELL`, else of `SHELL` | the shell a lesson for one shell is held against (`zsh`, `bash`); set it when Claude Code runs your commands in another shell than your login shell |
 | `COMPOUND_MODEL` | `haiku` | model that answers compound's questions |
-| `COMPOUND_JUDGE_TIMEOUT` | 10 | seconds to wait for that model |
+| `COMPOUND_JUDGE_TIMEOUT` | 10 | seconds to wait for that model; a question it has not answered by half of that, or by 5 s, is asked a second time |
 
 `compound status` in a terminal reads `COMPOUND_OFF`, `COMPOUND_RECUR_LIMIT` and
 `COMPOUND_SHELL` from the same `env` block, so its report matches what the mod does.
@@ -585,7 +585,7 @@ figures of your own log. compound never holds your work for long: a guard check 
 not answered in 1.5 seconds is abandoned and the call runs. Any other check that makes a
 tool call or a stop wait has 2 seconds, a check at a typed prompt has 5, the model has
 `COMPOUND_JUDGE_TIMEOUT` seconds, and a CLI call that runs out is not tried again in that
-turn.
+turn (the guard check: after two in a row).
 
 ## Troubleshooting
 

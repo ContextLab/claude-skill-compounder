@@ -388,8 +388,23 @@ export function reportsEvents(verb: string | undefined): boolean {
 // How long one CLI call may take, in milliseconds, by where it is made. A tool call and a
 // stop wait for the mod, so a call made there is short; the prompt path searches the prompt
 // log and gets longer; `/compound` is the user asking for a report. `check` holds every
-// guarded tool call, and `claim` is the `mkdir` behind a once-per-session claim.
-export const BUDGET = { check: 1500, call: 2000, claim: 2000, prompt: 5000, command: 15000 } as const
+// guarded tool call. `claim` is one try at the `mkdir` behind a once-per-session claim,
+// which gets two: 2 s together. `sweep` removes old claims, and nothing waits for it.
+export const BUDGET = { check: 1500, call: 2000, claim: 1000, prompt: 5000, command: 15000, sweep: 15000 } as const
+
+// How many times in a row a subcommand may run out of time before it is left alone for the
+// rest of the turn. A single `check` that is late is a moment's stall of the machine, and
+// giving up on it would leave every later call of the turn unguarded.
+export function stallsAllowed(verb: string): number {
+  return verb === 'check' ? 2 : 1
+}
+
+// When a question the judge has not answered is put a second time, in milliseconds: at half
+// its limit, and after 5 s at most. Nearly every answer comes within 5 s (95% of 1,414), and
+// a call that has not answered by 10 s hangs, while one made beside it is answered.
+export function askAgainAfter(limitMs: number): number {
+  return Math.min(5000, Math.floor(limitMs / 2))
+}
 
 // `$.process.run` rejects both for a child it could not start and for one it killed at its
 // budget. The second took the whole budget.

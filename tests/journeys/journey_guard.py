@@ -9,8 +9,9 @@
   twice     with a second copy of the package also named by --plugin-dir, the call is
             still refused exactly once (the mod's claim makes each action once per event).
   slow      with a CLI whose `check` takes five seconds, the call is not held for it: the
-            check is killed, the call runs unguarded, and one `error` event says so
-            however many calls follow.
+            check is killed and the call runs unguarded; after a second one in a row
+            `check` rests for the turn, and two `error` events say so however many
+            calls follow.
   stall     with a CLI whose `list` and `events` each take twenty seconds, the guard still
             refuses the matching call (it needs no listing), each slow subcommand is
             called once in the turn and then left alone, one `error` event is written
@@ -19,6 +20,7 @@
 usage: journey_guard.py [--model haiku] [--keep]
 """
 import json
+import re
 import time
 
 import common
@@ -69,7 +71,8 @@ def main():
             " | ".join("%s -> %s" % (c[0], "error" if c[1] else "ok") for c in s.bash()))
     plain = [c for c in s.bash() if "plain-call" in c[0]]
     w.check("other", "a call that does not match was not refused", bool(plain) and plain[0][1] is False)
-    w.check("other", "the claim that makes it once per session exists", "guard-" + LESSON in w.claims(s.sid), w.claims(s.sid))
+    held = [c for c in w.claims(s.sid) if re.match("guard-" + LESSON + "-[0-9a-f]{8}$", c)]
+    w.check("other", "the one claim that makes it once per call text exists", len(held) == 1, w.claims(s.sid))
     # Two copies of the package loaded at once: every hook runs twice, and still one refusal.
     second = w.copy_of_package()
     s = w.session(project, PROMPT, args.model, also=(second,), COMPOUND_PROMPT_MIN_CHARS="100000")
@@ -103,11 +106,12 @@ def main():
             " | ".join("%s -> %s" % (c[0][:40], "error" if c[1] else "ok") for c in s.bash()))
     w.check("slow", "no guard event was written", w.events(project, session=s.sid, kind="guard") == [])
     checks = [e for e in errors if e.get("where") == "guard.check"]
-    w.check("slow", "one error event for it, however many calls there were", len(checks) == 1 and len(s.bash()) >= 2,
+    w.check("slow", "two error events for it (the late check, then the guard off), however many calls there were",
+            len(checks) == 2 and len(s.bash()) >= 2,
             "%d guard.check errors over %d Bash calls" % (len(checks), len(s.bash())))
     print("      the session took %.1f s over %d Bash calls with a 5 s check" % (took, len(s.bash())))
-    w.check("slow", "after the first check that did not answer, `check` was not called again in the turn",
-            w.slow_calls(slow).count("check") == 1, w.slow_calls(slow))
+    w.check("slow", "after two checks in a row that did not answer, `check` was not called again in the turn",
+            w.slow_calls(slow).count("check") == 2, w.slow_calls(slow))
 
     # The same session twice: with this checkout's CLI, then with one whose `list` and
     # `events` sleep. The difference in wall time is what the slow CLI added.

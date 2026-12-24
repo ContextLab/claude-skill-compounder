@@ -289,6 +289,32 @@ class FindTest(Case):
         self.assertEqual(len(data["items"]), 2)
 
 
+class FindSlowPromptLogTest(Case):
+    """A prompt log that does not answer, as an executable that sleeps: `find --request` runs
+    while a typed prompt waits, so what the store holds is printed without it."""
+
+    REQUEST = "write a script that runs the zsh separator pipeline under a timeout"
+
+    def slow_surfer(self, seconds):
+        path = os.path.join(self.box.root, "slow-surfer")
+        with open(path, "w") as handle:
+            handle.write("#!/bin/sh\nexec sleep %d\n" % seconds)
+        os.chmod(path, 0o755)
+        return path
+
+    def test_a_request_is_answered_without_it_well_inside_the_prompts_budget(self):
+        self.box.add("zsh-separator-pipeline", "Use when a zsh separator breaks a pipeline.",
+                     "Quote the separator in the pipeline.\n")
+        began = time.monotonic()
+        data = json.loads(self.box.run("find", "--request", "--json", "--floor", "0", stdin=self.REQUEST,
+                                      COMPOUND_SURFER=self.slow_surfer(30)).stdout)
+        self.assertLess(time.monotonic() - began, 4.5, "both searches share one limit")
+        self.assertIn("zsh-separator-pipeline", [item["name"] for item in data["items"]])
+        self.assertEqual(data["prompts"], [])
+        self.assertTrue(data["surfer"].startswith("error: "), data["surfer"])
+        self.assertNotIn("memo_key", data, "a verdict on half of what was asked for is not one to remember")
+
+
 class FindPromptLogTest(Case):
     """Against the real history-surfer, cloned by the real `compound install`."""
 

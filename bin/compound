@@ -250,6 +250,9 @@ EVENT LOG
                                     unquoted int       reuse: names the answer gave with
                                                        no words of the prompt to show
                                                        for them, which were dropped
+                                    tries    int       how many times the model was asked,
+                                                       when a first call that did not
+                                                       answer was followed by a second
                                     memo*    bool      reuse: the verdict was taken from
                                                        the memo and no model was asked
                                                        (`ms` is then 0)
@@ -745,6 +748,11 @@ SEARCH_WORDS = 10
 REQUEST_CAP = 20000
 PROMPT_SHOWN = 300
 PROMPT_SHARE = 1.0 / 3
+# Seconds the prompt log is given: when a person searches, and for a request, which a typed
+# prompt waits for. The mod stops the whole `find` at 5 s, and what the store holds must be
+# printed before that, whatever the prompt log does.
+PROMPT_LOG_S = 20.0
+PROMPT_LOG_REQUEST_S = 2.5
 # How many sessions a hit names as having asked its text, and how many the memo keeps as
 # having asked a request it holds a verdict for.
 PROMPT_SESSIONS = 20
@@ -1458,9 +1466,17 @@ def issues_url():
     return "https://github.com/%s/issues" % upstream
 
 
+_COMPILED = {}
+
+
 def compile_match(pattern):
-    """A guard pattern as every reader compiles it: `^` and `$` at every line."""
-    return re.compile(pattern, re.MULTILINE)
+    """A guard pattern as every reader compiles it: `^` and `$` at every line. Kept for the
+    life of the process: `re` keeps 512 patterns, so a store with more compiled each of them
+    a second time in `check`, inside the time that is for matching."""
+    found = _COMPILED.get(pattern)
+    if found is None:
+        found = _COMPILED[pattern] = re.compile(pattern, re.MULTILINE)
+    return found
 
 
 def compile_problem(pattern):
@@ -5619,7 +5635,7 @@ def surfer_bin():
     return shutil.which("surfer")
 
 
-def prompt_hits(query, project, cap=5, share=0.0):
+def prompt_hits(query, project, cap=5, share=0.0, limit=20.0):
     """(hits, state). Prompt-log matches for the current project first, then for every
     project, de-duplicated, best first within each scope. `query` is [(word, stem, weight)].
     A prompt is matched on what is shown of it, its first PROMPT_SHOWN characters. A word
@@ -5627,7 +5643,8 @@ def prompt_hits(query, project, cap=5, share=0.0):
     word most of them carry tells little; a hit's `weight` is its share of the weight of
     all the words, and `score` how many of them it holds. With `share`, a hit must hold
     two of the words (or the one there is) and that share of the weight. One text asked in
-    several sessions is one hit, and `sessions` names them."""
+    several sessions is one hit, and `sessions` names them. `limit` is the seconds the two
+    searches have together: what was found by then is the answer, and the state says so."""
     binary = surfer_bin()
     if not binary:
         return [], "missing"
@@ -5640,15 +5657,22 @@ def prompt_hits(query, project, cap=5, share=0.0):
     seen = set()
     asked_in = {}
     state = "ok"
+    deadline = time.monotonic() + limit
     for scope, extra in (("project", ["--project", project]), ("all", ["--all"])):
         if len(hits) >= cap:
+            break
+        left = deadline - time.monotonic()
+        if left <= 0:
             break
         try:
             proc = subprocess.run(
                 [binary, "search", pattern, "--regex", "--json", "--limit", "200"] + extra,
                 cwd=project if os.path.isdir(project) else None,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=20)
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=left)
             rows = json.loads(proc.stdout.decode("utf-8", "replace") or "[]") if proc.returncode == 0 else None
+        except subprocess.TimeoutExpired:
+            state = "error: surfer search did not answer within %g s" % limit
+            continue
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             state = "error: %s" % one_line(exc)[:120]
             continue
@@ -5915,7 +5939,11 @@ def cmd_find(args):
     elif searched:
         prompts, state = prompt_hits([(word, root, weight_of(word, root, counts, len(candidates)))
                                       for word, root in searched], project,
-                                     share=PROMPT_SHARE if args.request else 0.0)
+                                     share=PROMPT_SHARE if args.request else 0.0,
+                                     limit=PROMPT_LOG_REQUEST_S if args.request else PROMPT_LOG_S)
+        if args.request and state.startswith("error"):
+            # A verdict given without the earlier requests is not one to remember for days.
+            del out["memo_key"]
     else:
         prompts, state = [], "ok"
     out["prompts"] = prompts

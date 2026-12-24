@@ -561,8 +561,9 @@ refused call again (see "After a refusal" under "Seeing it work"). That event is
 once the call has run, so the call does not wait for it.
 
 The call waits for `compound check`, so the check gets 1500 ms. A check that has not
-answered by then is killed and the call runs unguarded; an `error` is logged for it once
-per session, and `check` is not called again in that turn (see "The CLI's time").
+answered by then is killed and that call runs unguarded; the next call is checked again.
+When two checks in a row do not answer, `check` is not called again in that turn. An
+`error` is logged once per session for each of the two (see "The CLI's time").
 
 ### 3. Recall: a tool call failed
 
@@ -1025,10 +1026,29 @@ killed:
 | at a typed prompt (the listing, `find`, the unsettled captures, `insights --start`), and the pane's `events --json`, `list --json` and `show --json` | 5000 ms |
 | `/compound status`, the report the user asked for, and the pane's own `status --json` | 15000 ms |
 
+Two runs of `/bin/sh` are not CLI calls and have budgets of their own: a claim (see "Once,
+and only once") gets two tries of 1000 ms, and the sweep of old claims 15000 ms, which
+nothing waits for.
+
 A subcommand that ran out of time is not called again for the rest of the turn: the next
-typed prompt lets it be tried again. What depended on it is skipped (a call runs
+typed prompt lets it be tried again. `check` is left alone only after two timeouts in a
+row, since one late answer is a moment's stall of the machine and giving up on it would
+leave every later call of the turn unguarded. What depended on it is skipped (a call runs
 unguarded, a failure gets no recalled lesson, a stop is not refused). So a slow CLI
-costs a turn one budget per subcommand, not one per tool call.
+costs a turn one budget per subcommand (two for `check`), not one per tool call.
+
+Within `find --request` the prompt log's two searches have 2.5 s together. When they do not
+answer in that time, what the store holds is printed without them, `surfer` says so, and
+no `memo_key` is printed: a verdict given without the earlier requests is not remembered.
+A `find WORDS` that a person runs gives the prompt log 20 s.
+
+### The model's time
+
+A question to the model ends at `COMPOUND_JUDGE_TIMEOUT`. Some calls hang and answer at no
+limit, while a call made beside them is answered, so a question still open at half that
+limit, and after 5 s at most, is put a second time. The first answer of the two is taken and the
+other call is cut. Nothing waits longer than the one limit. A call that fails outright (an
+API error) is not repeated. The `judge` event of a question put twice carries `tries: 2`.
 
 A failure of a CLI call (a timeout, or an exit status the mod does not expect) is logged
 as an `error` once per session for each distinct subcommand and message.
@@ -1252,7 +1272,10 @@ asked about lessons once. The mod keeps that record in
 two places: in the running process, which is checked first, and as a directory under
 `<COMPOUND_HOME>/claims/<session id>/`, which holds when the package is loaded twice in
 one session or the module is reloaded. When the directory cannot be made, the mod does
-not refuse at all, and logs an `error` once for the session.
+not refuse at all, and logs an `error` once for the session. A claim that is stopped at its
+budget is tried once more; found made on that second try, it may be the first try's or
+another copy's, so nothing is refused for it. Claims of old sessions are removed once per
+process, behind the first claim, and a failure there costs no claim.
 
 ### How lesson text is presented
 
@@ -1896,7 +1919,8 @@ in a terminal it is dropped at the session's next typed prompt or when the minut
   whatever the answer: `moment` (`reuse`, `recall` or `fix`), `verdict` (`named`,
   `nothing` or `not-substantial` for reuse; `named` or `none` for recall; `fix`, `known`
   or `none` for a fix; `unanswered` or `unreadable` for any), `ms` (the milliseconds the
-  model call took), and where there are any `named`, `reason`, `tool`, `prompt_id` and
+  model call took), and where there are any `tries` (2 when the question was put twice),
+  `named`, `reason`, `tool`, `prompt_id` and
   `unquoted` (reuse: how many names the answer gave without words of the prompt). A
   reuse verdict taken from the memo writes one too, with `memo: true` and `ms` 0, and
   the `reuse` event it leads to carries `memo: true`.
@@ -2101,7 +2125,7 @@ A value of the wrong shape (not a whole number where one is expected) is the def
 | `COMPOUND_PLATFORM` | this machine's | CLI | The platform a lesson's `platform` is held against: `darwin`, `linux`, `windows`. Resolved like `COMPOUND_RECUR_LIMIT`. For tests, and for a machine the CLI names wrongly. |
 | `COMPOUND_SHELL` | the file name of `CLAUDE_CODE_SHELL`, else of `SHELL` | CLI | The shell a lesson's `shell` is held against (`zsh`, `bash`), when the Bash tool's shell is not the one inferred. Resolved like `COMPOUND_RECUR_LIMIT`. |
 | `COMPOUND_MODEL` | `haiku` | mod | The model that answers the mod's three questions: an alias or a model id. |
-| `COMPOUND_JUDGE_TIMEOUT` | 10 | mod | Seconds to wait for that model's answer. |
+| `COMPOUND_JUDGE_TIMEOUT` | 10 | mod | Seconds to wait for that model's answer. A question still open at half of it, and after 5 s at most, is put a second time (see "The model's time"). |
 | `COMPOUND_BIN` | `compound` on `PATH` | mod | The CLI the mod runs when the package holds no `bin/compound` of its own. |
 | `COMPOUND_HOME` | `<claude dir>/compound` | mod, CLI, installer | The user level's root: user lessons, the event log, the claims, the memo, the install record, the switch file `disabled.json`, and the clone `install.sh` makes. |
 | `COMPOUND_CLAUDE_DIR` | `~/.claude` | mod, CLI, installer | The Claude Code directory: `settings.json` and the user skills. `install.sh` reads it only for the default of `COMPOUND_HOME`. |
