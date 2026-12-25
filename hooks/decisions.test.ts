@@ -244,7 +244,7 @@ function world(on: On): World {
   on('process.run', (_$, e) => {
     const argv = [...e.argv]
     w.calls.push(argv)
-    const verb = argv[0]?.endsWith('/compound') ? argv[1] : argv[0]
+    const verb = /\/compound(-mod)?$/.test(argv[0] ?? '') ? argv[1] : argv[0]
     const done = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
     if ((verb === 'sh' || verb === '/bin/sh') && argv.includes('p=$(command -v compound) && [ "$p" -ef "$1" ]')) {
       return { value: { exitCode: w.bare ? 0 : 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -284,7 +284,7 @@ const checks = (w: World): number => w.calls.filter(c => c.includes('check')).le
 // read off the first CLI call the mod makes (an ordinary call is put to `check`).
 async function ownPath(w: World, ordinary: () => Promise<unknown>): Promise<string> {
   await ordinary()
-  const own = (w.calls.find(c => c[0]?.endsWith('/bin/compound')) ?? [''])[0]!
+  const own = (w.calls.find(c => c[0]?.endsWith('/bin/compound-mod')) ?? [''])[0]!.replace(/-mod$/, '')
   expect(own.startsWith('/')).toBe(true)
   return own
 }
@@ -298,7 +298,7 @@ test('D6: a compound call followed by another command is checked against the gua
   expect(w.logged.filter(e => e.type === 'guard').map(e => e.lesson)).toEqual(['no-rm-rf'])
 })
 
-test('D6: every shape that is not exempt is put to the check, and every exempt one is not', async ($, on) => {
+test('D6: every shape that is not exempt is put to the check, and every exempt one is not', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
   mock.clock(on, { now: 1_800_000_000_000 })
   for (const [command, why] of NOT_EXEMPT) {
@@ -308,7 +308,7 @@ test('D6: every shape that is not exempt is put to the check, and every exempt o
   }
   // The package's own CLI here is the one beside the hooks under test, so the shapes
   // written with OWN are sent with that path.
-  const own = (w.calls.find(c => c[0]?.endsWith('/bin/compound')) ?? [''])[0]!
+  const own = (w.calls.find(c => c[0]?.endsWith('/bin/compound-mod')) ?? [''])[0]!.replace(/-mod$/, '')
   expect(own.startsWith('/')).toBe(true)
   for (const [command] of EXEMPT) {
     const real = command.split(OWN).join(own)

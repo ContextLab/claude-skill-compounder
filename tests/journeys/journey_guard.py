@@ -9,9 +9,11 @@
   twice     with a second copy of the package also named by --plugin-dir, the call is
             still refused exactly once (the mod's claim makes each action once per event).
   slow      with a CLI whose `check` takes five seconds, the call is not held for it: the
-            check is killed and the call runs unguarded; after a second one in a row
-            `check` rests for the turn, and two `error` events say so however many
-            calls follow.
+            check is tried twice, both are killed and the call runs unguarded; after a
+            second call in a row like that `check` rests for 30 seconds, and two `error`
+            events say so however many calls follow.
+  late      with a CLI whose `log` takes four seconds, the call is refused after two, and
+            the `guard` event is written all the same, with no error.
   stall     with a CLI whose `list` and `events` each take twenty seconds, the guard still
             refuses the matching call (it needs no listing), each slow subcommand is
             called once in the turn and then left alone, one `error` event is written
@@ -110,8 +112,18 @@ def main():
             len(checks) == 2 and len(s.bash()) >= 2,
             "%d guard.check errors over %d Bash calls" % (len(checks), len(s.bash())))
     print("      the session took %.1f s over %d Bash calls with a 5 s check" % (took, len(s.bash())))
-    w.check("slow", "after two checks in a row that did not answer, `check` was not called again in the turn",
-            w.slow_calls(slow).count("check") == 2, w.slow_calls(slow))
+    w.check("slow", "after two calls in a row whose two checks did not answer, `check` rested",
+            w.slow_calls(slow).count("check") == 4, w.slow_calls(slow))
+
+    late = w.slow_copy("log", 4, name="late-copy")
+    s = w.session(project, PROMPT, args.model, plugin=late, COMPOUND_PROMPT_MIN_CHARS="100000")
+    marked = [c for c in s.bash() if "GUARDED_MARKER_42" in c[0]]
+    rows = w.events(project, session=s.sid, kind="guard")
+    w.show("guard", rows)
+    w.check("late", "the matching call was refused", bool(marked) and marked[0][1] is True)
+    w.check("late", "its event was written, though that took longer than the call waited", len(rows) == 1, w.slow_calls(late))
+    w.check("late", "a log that is late is no error", w.events(project, session=s.sid, kind="error") == [],
+            w.events(project, session=s.sid, kind="error"))
 
     # The same session twice: with this checkout's CLI, then with one whose `list` and
     # `events` sleep. The difference in wall time is what the slow CLI added.

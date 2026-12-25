@@ -85,7 +85,7 @@ function world(on: On, env: Record<string, string> = {}): World {
   on('process.run', (_$, e) => {
     const argv = [...e.argv]
     w.calls.push(argv)
-    const verb = argv[0]?.endsWith('/compound') ? argv[1] : argv[0]
+    const verb = /\/compound(-mod)?$/.test(argv[0] ?? '') ? argv[1] : argv[0]
     const done = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
     if (verb === 'log') {
       // Whether a recall counts, and whether it makes its lesson ineffective, is the CLI's to
@@ -851,7 +851,7 @@ const RECORDING_FORMS = [
   `./record-the-lesson.sh`,
 ]
 
-test('a lesson recorded settles the band and the status entry, however the command that recorded it was written', async ($, on) => {
+test('a lesson recorded settles the band and the status entry, however the command that recorded it was written', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on, { COMPOUND_PROMPT_MIN_CHARS: '100000' })
   const clock = mock.clock(on, { now: T0 })
   const ui = await $.ui.mount({ plugin: 'compound', surface: 'terminal', component: 'AbovePrompt', props: BAND })

@@ -29,8 +29,8 @@ function world(on: On, env: Record<string, string> = {}): World {
   on('ui.panes', () => ({ value: [] }))
   on('process.run', (_$, e) => {
     const argv = [...e.argv]
-    const verb = argv[0]?.endsWith('/compound') ? argv[1] : argv[0]
-    if (argv[0]?.endsWith('/bin/compound')) w.cli = argv[0]
+    const verb = /\/compound(-mod)?$/.test(argv[0] ?? '') ? argv[1] : argv[0]
+    if (argv[0]?.endsWith('/bin/compound-mod')) w.cli = argv[0].replace(/-mod$/, '')
     const done = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
     if (verb === 'log') {
       w.logged.push(JSON.parse(e.init?.stdin ?? '{}') as Record<string, unknown>)

@@ -565,7 +565,7 @@ ENVIRONMENT
     COMPOUND_CLAUDE_DIR  the Claude Code directory (default ~/.claude)
     COMPOUND_PROJECT     the project root, overriding git
     COMPOUND_NOW         pins the clock: epoch seconds or an ISO 8601 time
-    COMPOUND_CHECK_BUDGET_MS  milliseconds one `check` spends matching, counted once the lessons
+    COMPOUND_CHECK_BUDGET_MS  milliseconds of CPU one `check` spends matching, counted once the lessons
                               are loaded, default 500
     COMPOUND_RECUR_LIMIT recurrences before a lesson is ineffective (default 2)
     COMPOUND_INSIGHTS_DAYS  days between runs of /insights (default 7; 0 turns them off)
@@ -660,6 +660,12 @@ SCRIPT_DIRS = ("scripts", "bin", "tools")
 SCRIPT_CAP = 200
 WEEK = 7 * 86400
 CHECK_BUDGET_MS = 500
+# The limits on running patterns are there to stop one that backtracks without end, so they
+# are CPU time (`stop_after`). On a busy machine an ordinary pattern waits for a processor
+# far longer than it uses one, and a guard dropped for that would be missing just then. The
+# process that waits for the patterns gives up after this many times the limit: more, and a
+# pattern without end could hold `check` past what the mod waits, and every answer be lost.
+BUSY = 2
 CHECK_TEXT_CAP = 20000
 # A lesson file is read by every command, and anyone who can commit to a repository can
 # write one there: what is read from it is bounded. A SKILL.md larger than this, more
@@ -667,8 +673,8 @@ CHECK_TEXT_CAP = 20000
 LESSON_BYTES = 262144
 MATCH_MAX = 32
 MATCH_CHARS = 2000
-# How long `scan` waits for the patterns of every lesson to be tried on the probes below.
-# They are tried in a child process that is abandoned at this limit, because a pattern
+# The CPU time `scan` gives the patterns of every lesson to be tried on the probes below.
+# They are tried in a child process that is ended at this limit, because a pattern
 # can be written to backtrack without end on a ten-character probe.
 VET_BUDGET_MS = 200
 # A name of a skill directory or a path of a script that is listed: one line of
@@ -1631,7 +1637,7 @@ def vet_patterns(items):
                 issue = "cannot be tried: %s" % type(exc).__name__
             report("E%d %s" % (index, issue or ""))
 
-    lines = in_child(work, time.monotonic() + VET_BUDGET_MS / 1000.0)
+    lines = in_child(work, VET_BUDGET_MS / 1000.0)
     started = set()
     for line in lines:
         head, _, rest = line.partition(" ")
@@ -1658,11 +1664,23 @@ def vet_patterns(items):
             item["match"] = [pattern for pattern in item["match"] if pattern in keep.get(number, [])]
 
 
-def in_child(work, deadline):
-    """The lines `work(report)` reported before `deadline` (time.monotonic), in order.
-    `work` runs in a forked child that is killed at the deadline: a regular expression
-    that backtracks without end cannot be interrupted from inside the process that
-    runs it. Where there is no fork, it runs here and is not limited."""
+def stop_after(seconds):
+    """Ends this process, a child made to run patterns, once it has used `seconds` of CPU
+    time. The kernel does it (SIGPROF, whose default is to end the process), so it works
+    while a regular expression is running."""
+    import signal
+
+    signal.signal(signal.SIGPROF, signal.SIG_DFL)
+    signal.setitimer(signal.ITIMER_PROF, seconds)
+
+
+def in_child(work, seconds):
+    """The lines `work(report)` reported within `seconds` of CPU time, in order.
+    `work` runs in a forked child that is ended at that limit, and killed after BUSY times
+    as long by the clock: a regular expression that backtracks without end cannot be
+    interrupted from inside the process that runs it. Where there is no fork, it runs here
+    and is not limited."""
+    deadline = time.monotonic() + seconds * BUSY
     lines = []
     if not hasattr(os, "fork"):
         work(lines.append)
@@ -1675,6 +1693,7 @@ def in_child(work, deadline):
         code = 0
         try:
             os.close(reader)
+            stop_after(seconds)
             work(lambda line: os.write(writer, (line.replace("\n", " ") + "\n").encode("utf-8", "replace")))
         except BaseException:
             code = 1
@@ -2026,8 +2045,22 @@ def masked_event(event):
 # ----------------------------------------------------------------------------- events
 
 
-def read_events():
-    """(events, unparseable line count). A missing log is an empty one."""
+# A word that is the same characters in any JSON text that holds it.
+PLAIN_WORD = re.compile(r"^[A-Za-z0-9_-]+\Z")
+
+
+def read_events(field=None, values=()):
+    """(events, unparseable line count). A missing log is an empty one.
+
+    `field`, `values`: only events whose `field` is one of these are wanted. Parsing is
+    nearly all of what reading a log costs, so a line that nowhere gives the field one of
+    them is passed over unparsed. The result can still hold events the caller does not want
+    (the field may be a nested one): it filters as it would anyway. A value that JSON could
+    have written another way (see PLAIN_WORD) turns this off. A line that is cut short is
+    always parsed, so it is counted."""
+    holds = None
+    if field is not None and all(PLAIN_WORD.match(value) for value in values):
+        holds = re.compile(r'"%s"\s*:\s*"(?:%s)"' % (field, "|".join(values))).search
     events = []
     bad = 0
     try:
@@ -2038,6 +2071,8 @@ def read_events():
         for line in handle:
             line = line.strip()
             if not line:
+                continue
+            if holds is not None and line[0] == "{" and line[-1] == "}" and not holds(line):
                 continue
             try:
                 event = json.loads(line)
@@ -3220,6 +3255,11 @@ def insight_states(events, clock):
             state = "open"
         out[ident] = (event, state)
     return out
+
+
+# Every type of event `unsettled`, `settled_by` and `insight_states` look at: what `compound
+# events --unsettled` reads of the log.
+UNSETTLED_TYPES = ("capture", "recall", "learn", "skip", "rm", "skill", "promote", "insight", "remind")
 
 
 def settled_by(debt, event):
@@ -6018,12 +6058,12 @@ def _match_inline(guards, text, report, shell=False):
         report("H" if hit else "M", index)
 
 
-def run_guards(guards, text, deadline, shell=False):
+def run_guards(guards, text, seconds, shell=False):
     """(indexes that hit, indexes that did not finish, indexes never started).
 
     The matching runs in a forked child that reports each guard as it starts and as it
-    ends; the parent waits until `deadline` (time.monotonic) and then kills it. A
-    regular expression that backtracks without end cannot be interrupted from inside
+    ends, and has `seconds` of CPU time (`stop_after`); the parent waits BUSY times as long
+    by the clock and then kills it. A regular expression that backtracks without end cannot be interrupted from inside
     the process that runs it, so it is run in one that can be abandoned."""
     started, ended, hits = [], [], []
 
@@ -6034,6 +6074,7 @@ def run_guards(guards, text, deadline, shell=False):
 
     if not guards:
         return hits, [], []
+    deadline = time.monotonic() + seconds * BUSY
     if not hasattr(os, "fork"):
         _match_inline(guards, text, note, shell)
         return hits, [], []
@@ -6045,6 +6086,7 @@ def run_guards(guards, text, deadline, shell=False):
         code = 0
         try:
             os.close(reader)
+            stop_after(seconds)
             _match_inline(guards, text, lambda kind, index: os.write(writer, ("%s%d\n" % (kind, index)).encode()),
                           shell)
         except BaseException:
@@ -6129,8 +6171,8 @@ def cmd_check(args=None, count=False):
         # The budget is for matching (and the probes after it), so it starts here, once the
         # lessons are read and compiled: loading them scales with the store and with how
         # busy the machine is, and charged to the budget it left no time to test any guard.
-        deadline = time.monotonic() + budget
-        hits, unfinished, never = run_guards([guarded[index]["match"] for index in order], text, deadline,
+        deadline = time.monotonic() + budget * BUSY
+        hits, unfinished, never = run_guards([guarded[index]["match"] for index in order], text, budget,
                                              shell=tool == "Bash" and isinstance(payload, dict))
         hits, unfinished, never = ([order[index] for index in found] for found in (hits, unfinished, never))
         # See "Several guards on one call": no guard yields to another. Every guard in
@@ -6510,7 +6552,7 @@ def summary_problem(summary):
 def stopped_by(guards, command):
     """(indexes of `guards` that stop the Bash command, indexes that did not finish).
     `guards` is a list of pattern lists, matched as `check` matches them."""
-    hits, unfinished, never = run_guards(guards, command, time.monotonic() + PIN_GUARD_SECONDS, shell=True)
+    hits, unfinished, never = run_guards(guards, command, PIN_GUARD_SECONDS, shell=True)
     return hits, unfinished + never
 
 
@@ -7189,7 +7231,15 @@ def cmd_events(args):
         since = parse_ts(args.since)
         if since is None:
             raise usage("--since %r is neither epoch seconds nor an ISO 8601 time" % args.since)
-    events, bad = read_events()
+    # The mod asks for these while a tool call or a stop waits, on a log of any size.
+    if args.unsettled:
+        events, bad = read_events("type", UNSETTLED_TYPES)
+    elif args.session:
+        events, bad = read_events("session", [args.session])
+    elif args.type:
+        events, bad = read_events("type", [args.type])
+    else:
+        events, bad = read_events()
     if args.unsettled:
         clock = now()
         owed = [dict(event, id=capture_id(event)) if event.get("type") == "capture" else event

@@ -1,0 +1,25 @@
+#!/bin/sh
+# bin/compound as the mod runs it: the same file, the same arguments, less time to start.
+#
+# Python compiles a program it is given by path on every run and keeps the bytecode only of
+# what it imports. For bin/compound that compile is about 90 ms of CPU, half of a guard
+# check, and on a busy machine CPU is what a check waits for. This loads bin/compound as an
+# import does, so its bytecode is kept (in bin/__pycache__, or where PYTHONPYCACHEPREFIX
+# says) and made again whenever the file changes. Where it cannot be written, the file is
+# compiled as before.
+#
+# -S: the site-packages directory, which the CLI does not use, is not read. With -c the
+# import path begins with the directory the call runs in, as "": it is taken out before
+# anything is imported, so no file of a project is ever run.
+exec python3 -S -c '
+import sys
+sys.path[:] = [entry for entry in sys.path if entry]
+from importlib.machinery import SourceFileLoader
+path = sys.argv[1]
+sys.argv[:] = sys.argv[1:]
+module = type(sys)("compound")
+module.__file__ = path
+sys.modules["compound"] = module
+exec(SourceFileLoader("compound", path).get_code("compound"), module.__dict__)
+sys.exit(module.run(sys.argv[1:]))
+' "${0%-mod}" "$@"

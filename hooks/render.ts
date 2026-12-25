@@ -388,13 +388,16 @@ export function reportsEvents(verb: string | undefined): boolean {
 // How long one CLI call may take, in milliseconds, by where it is made. A tool call and a
 // stop wait for the mod, so a call made there is short; the prompt path searches the prompt
 // log and gets longer; `/compound` is the user asking for a report. `check` holds every
-// guarded tool call. `claim` is one try at the `mkdir` behind a once-per-session claim,
+// guarded tool call: a try gets `check`, and when it has not answered after `checkAgain` a
+// second one is started beside it, so a call waits for both together at most. `log` is how
+// long an event may take to be written; what waits for it waits `call` and goes on without
+// it. After two calls in a row whose checks were late, `check` rests for `checkRest`. `claim` is one try at the `mkdir` behind a once-per-session claim,
 // which gets two: 2 s together. `sweep` removes old claims, and nothing waits for it.
-export const BUDGET = { check: 1500, call: 2000, claim: 1000, prompt: 5000, command: 15000, sweep: 15000 } as const
+export const BUDGET = { check: 2000, checkAgain: 1000, checkRest: 30000, call: 2000, log: 15000, claim: 1000, prompt: 5000, command: 15000, sweep: 15000 } as const
 
-// How many times in a row a subcommand may run out of time before it is left alone for the
-// rest of the turn. A single `check` that is late is a moment's stall of the machine, and
-// giving up on it would leave every later call of the turn unguarded.
+// How many times in a row a subcommand may run out of time before it is left alone: `check`
+// for BUDGET.checkRest, any other for the rest of the turn. A single `check` that is late,
+// its second try too, is a moment's stall of the machine, and the next call is checked.
 export function stallsAllowed(verb: string): number {
   return verb === 'check' ? 2 : 1
 }

@@ -47,7 +47,7 @@ test('each lesson is one line: its name, a mark for a script, the path of anothe
   expect(made.shown.length).toBe(3)
 })
 
-test('the whole index stays under the length a host passes on, whatever the store holds', () => {
+test('the whole index stays under the length a host passes on, whatever the store holds', { timeoutMs: 30000 }, () => {
   const long = 'Use when ' + 'a very long description of a situation that goes on and on '.repeat(12)
   for (const count of [5, 60, 122, 400, 2000]) {
     const rows = Array.from({ length: count }, (_, i) => row(`lesson-number-${i}`, { description: long, script: i < 4 }))

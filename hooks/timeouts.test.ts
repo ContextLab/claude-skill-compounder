@@ -26,6 +26,9 @@ type World = {
   checks: number
   // Whether the nth `check` hangs until it is killed.
   slowCheck: (n: number) => boolean
+  // What the nth `log` waits for before it writes, and the budget each was given.
+  slowLog: (n: number) => Promise<void> | undefined
+  logLimits: (number | undefined)[]
   shells: Shell[]
   // Whether the nth run of /bin/sh hangs until it is killed.
   slowShell: (n: number, shell: Shell) => boolean
@@ -41,7 +44,7 @@ const killed = (ms: number): Promise<never> => new Promise((_resolve, reject) =>
 function world(on: On, env: Record<string, string> = {}): World {
   worlds += 1
   const n = worlds
-  const w: World = { logged: [], asked: 0, cut: 0, model: () => NONE, checks: 0, slowCheck: () => false, shells: [], slowShell: () => false, claimExit: 0 }
+  const w: World = { logged: [], asked: 0, cut: 0, model: () => NONE, checks: 0, slowCheck: () => false, slowLog: () => undefined, logLimits: [], shells: [], slowShell: () => false, claimExit: 0 }
   mock.env(on, { HOME: '/home/me', COMPOUND_HOME: '/home/me/compound', COMPOUND_PROMPT_MIN_CHARS: '100000', ...env })
   on('session.id', () => ({ value: `timeouts-${n}` }))
   on('session.root', () => ({ value: `/work/timeouts-${n}` }))
@@ -63,8 +66,13 @@ function world(on: On, env: Record<string, string> = {}): World {
     }
     const verb = argv[1]
     if (verb === 'log') {
-      w.logged.push(JSON.parse(e.init?.stdin ?? '{}') as Record<string, unknown>)
-      return done('')
+      w.logLimits.push(e.init?.timeoutMs)
+      const write = () => {
+        w.logged.push(JSON.parse(e.init?.stdin ?? '{}') as Record<string, unknown>)
+        return done('')
+      }
+      const slow = w.slowLog(w.logLimits.length)
+      return slow === undefined ? write() : slow.then(write)
     }
     if (verb === 'list') return done(LESSONS)
     if (verb === 'check') {
@@ -185,36 +193,106 @@ test('a longer COMPOUND_JUDGE_TIMEOUT does not put the second call off: it is ma
 
 // ---- the check ----
 
-test('one check stopped at its budget leaves only its own call unguarded', { timeoutMs: 15000 }, async ($, on) => {
+test('a check that has not answered after a second is tried again beside the first, and the call is still guarded', async ($, on) => {
+  const w = world(on)
+  const clock = timed(w, on)
+  w.slowCheck = n => n === 1
+  const call = $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
+  await clock.advance(BUDGET.checkAgain - 100)
+  expect(w.checks).toBe(1)
+  await clock.advance(200)
+  expect((await call).deny).toContain('lesson=no-rm-rf')
+  expect(w.checks).toBe(2)
+  expect(of(w, 'error')).toEqual([])
+})
+
+test('a check that answers in time is made once', async ($, on) => {
+  const w = world(on)
+  const clock = timed(w, on)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await clock.advance(5000)
+  expect(w.checks).toBe(1)
+})
+
+test('one check whose two tries are stopped leaves only its own call unguarded', { timeoutMs: 15000 }, async ($, on) => {
   const w = world(on)
   timed(w, on)
-  w.slowCheck = n => n === 1
+  w.slowCheck = n => n <= 2
   expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).deny).toBe(undefined)
   const next = await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
-  expect(w.checks).toBe(2)
+  expect(w.checks).toBe(3)
   expect(next.deny).toContain('lesson=no-rm-rf')
   expect(of(w, 'error').map(e => e.where)).toEqual(['guard.check'])
   expect(String(of(w, 'error')[0]?.message)).toContain('ran unguarded')
 })
 
-test('two checks in a row stopped at their budget: check is not called again until the next prompt', { timeoutMs: 15000 }, async ($, on) => {
+test('two checks in a row stopped, both tries of each: check rests until the next prompt', { timeoutMs: 20000 }, async ($, on) => {
   const w = world(on)
   timed(w, on)
-  w.slowCheck = n => n <= 2
+  w.slowCheck = n => n <= 4
   for (const command of ['ls', 'pwd', 'rm -rf build', 'date']) expect((await $.tool.call({ tool: 'Bash', command })).deny).toBe(undefined)
-  expect(w.checks).toBe(2)
-  expect(of(w, 'error').map(e => String(e.message).includes('not called again in this turn'))).toEqual([false, true])
+  expect(w.checks).toBe(4)
+  expect(of(w, 'error').map(e => String(e.message).includes('it rests for 30 s'))).toEqual([false, true])
   await $.prompt.submit(typed('carry on'))
   expect((await $.tool.call({ tool: 'Bash', command: 'rm -rf dist' })).deny).toContain('lesson=no-rm-rf')
 })
 
-test('a check that answers clears the count: two timeouts apart do not switch the guard off', { timeoutMs: 15000 }, async ($, on) => {
+test('a check that rests is asked again after 30 seconds of the same turn, and the calls are guarded again', { timeoutMs: 20000 }, async ($, on) => {
+  const w = world(on)
+  const clock = timed(w, on)
+  w.slowCheck = n => n <= 4
+  for (const command of ['ls', 'pwd']) await $.tool.call({ tool: 'Bash', command })
+  await clock.advance(BUDGET.checkRest - 1000)
+  expect((await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })).deny).toBe(undefined)
+  expect(w.checks).toBe(4)
+  await clock.advance(1001)
+  expect((await $.tool.call({ tool: 'Bash', command: 'rm -rf dist' })).deny).toContain('lesson=no-rm-rf')
+  expect(w.checks).toBe(5)
+})
+
+test('a check that answers clears the count: two timeouts apart do not switch the guard off', { timeoutMs: 20000 }, async ($, on) => {
   const w = world(on)
   timed(w, on)
-  w.slowCheck = n => n === 1 || n === 3
+  w.slowCheck = n => n <= 2 || n === 4 || n === 5
   for (const command of ['ls', 'pwd', 'date']) await $.tool.call({ tool: 'Bash', command })
   expect((await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })).deny).toContain('lesson=no-rm-rf')
-  expect(w.checks).toBe(4)
+  expect(w.checks).toBe(6)
+})
+
+// ---- the log ----
+
+// Two refusals: each writes a `guard` event.
+test('a log that is slow costs a hook two seconds once, and every event is written, in order', async ($, on) => {
+  const w = world(on)
+  const clock = timed(w, on)
+  let release: () => void = () => undefined
+  w.slowLog = n => (n === 1 ? new Promise<void>(resolve => (release = resolve)) : undefined)
+  const first = $.tool.call({ tool: 'Bash', command: 'rm -rf one' })
+  let isBack = false
+  void first.then(() => (isBack = true))
+  await clock.advance(BUDGET.call - 100)
+  expect(isBack).toBe(false)
+  await clock.advance(200)
+  expect((await first).deny).toContain('lesson=no-rm-rf')
+  // The log is behind: the next refusal does not wait for it, and its event waits its turn.
+  expect((await $.tool.call({ tool: 'Bash', command: 'rm -rf two' })).deny).toContain('lesson=no-rm-rf')
+  expect(w.logged).toEqual([])
+  release()
+  await new Promise<void>(resolve => later(resolve, 50))
+  expect(of(w, 'guard').map(e => e.text)).toEqual(['rm -rf one', 'rm -rf two'])
+  expect(of(w, 'error')).toEqual([])
+  // Caught up: the next event is waited for again.
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf three' })
+  expect(of(w, 'guard').length).toBe(3)
+})
+
+test('an event gets longer to be written than a hook waits for it', async ($, on) => {
+  const w = world(on)
+  timed(w, on)
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
+  expect(w.logLimits.length).toBeGreaterThan(0)
+  expect([...new Set(w.logLimits)]).toEqual([BUDGET.log])
+  expect(BUDGET.log).toBeGreaterThan(BUDGET.call)
 })
 
 // ---- the claims ----

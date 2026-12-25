@@ -477,7 +477,8 @@ test('a moved lesson names the projects that keep a committed copy of it', async
 // ---- the CLI's time, and what it changed ----
 
 test('a CLI call on a tool-call or stop path gets two seconds at most, one on the prompt path five', async () => {
-  expect(BUDGET.check).toBe(1500)
+  expect(BUDGET.check <= 2000).toBe(true)
+  expect(BUDGET.checkAgain < BUDGET.check).toBe(true)
   expect(BUDGET.call <= 2000).toBe(true)
   expect(BUDGET.claim <= 2000).toBe(true)
   expect(BUDGET.prompt <= 5000).toBe(true)

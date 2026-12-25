@@ -71,12 +71,13 @@ import {
 // one `$.process.run` of bin/compound, and ./store reads what it prints. Every firing
 // writes an event that way and sets the status entry.
 //
-// EVERY CLI CALL HAS A BUDGET (./render BUDGET): 1.5 s for the check a tool call waits
-// for, 2 s for anything else on a tool-call or stop path, 5 s at a typed prompt. Before a
-// tool call the mod makes ONE call, `check`, and no listing. A subcommand that ran out of
-// time (`check`: twice in a row) is not called again until the next typed prompt
-// (`stalled`), so a slow CLI costs a turn one budget per subcommand, two for `check`, and
-// not one per tool call. Every failure of the mod itself is
+// EVERY CLI CALL HAS A BUDGET (./render BUDGET): 2 s on a tool-call or stop path, 5 s at a
+// typed prompt. Before a tool call the mod makes ONE call, `check`, and no listing; a check
+// that has not answered after 1 s is started a second time beside the first, and the first
+// answer is used. A subcommand that ran out of time is not called again
+// until the next typed prompt (`stalled`), and `check`, late for two calls in a row, rests
+// for 30 s: a turn can last hours, and a busy minute must not leave the rest unguarded. AN EVENT IS NOT LOST TO A SLOW `log`:
+// the hook goes on after 2 s, and the write goes on behind it (`append`). Every failure of the mod itself is
 // caught, logged as an `error`, and told to Claude at the next typed prompt. Lesson text is
 // only ever shown to Claude as a quotation (./render), never as the mod's own instruction.
 // COMPOUND_OFF=1 switches all of it off.
@@ -158,6 +159,8 @@ const reports = new Map<string, number>()
 // The subcommands that ran out of time in a session's current turn. None of them is
 // called again until the next typed prompt starts a turn.
 const stalled = new Map<string, Map<string, number>>()
+// Until when a session's `check` rests, in the clock's milliseconds.
+const checkRests = new Map<string, number>()
 // The sessions whose last `check` said that no lesson carries a pattern: nothing can hit,
 // so no call is made before a tool call. Forgotten at each typed prompt and whenever the
 // session runs a CLI command that changes the store.
@@ -189,6 +192,13 @@ type Owing = { ids: string[]; weak: string[]; since: number }
 const owing = new Map<string, Owing>()
 let sweptClaims = false
 let ownCli: string | undefined
+let ownRunner: string | undefined
+// The last event being written: events are written one after another, in the order they
+// happened, so a slow log never has several processes waiting at once.
+let writing: Promise<unknown> = Promise.resolve()
+// Whether an event outlasted what a hook waits for it and is still being written: until the
+// log has caught up, no hook waits for it again.
+let logBehind = false
 let settings: { at: number; off: boolean; quiet: boolean; knobs: Knobs } | undefined
 // The band's one timer, whether a frame is being drawn, and what the last frame showed.
 let ticker: Timer | undefined
@@ -223,6 +233,16 @@ async function cliPath($: EngineInterface): Promise<string> {
     return own
   }
   return (await $.env.get('COMPOUND_BIN')) || 'compound'
+}
+
+// What `spawn` starts: the package's CLI through bin/compound-mod, which keeps its bytecode
+// and so starts in half the CPU time, else the CLI itself. Messages always name `cliPath`.
+async function runner($: EngineInterface): Promise<string> {
+  if (ownRunner !== undefined) return ownRunner
+  const cli = await cliPath($)
+  if (cli !== ownCli) return cli
+  ownRunner = (await $.fs.exists(`${cli}-mod`)) ? `${cli}-mod` : cli
+  return ownRunner
 }
 
 // The verb of a Bash call that is the CLI's own call, or undefined: see ./render soleCli.
@@ -289,7 +309,7 @@ async function spawn($: EngineInterface, args: readonly string[], stdin?: string
     if (claudeDir) env.COMPOUND_CLAUDE_DIR = claudeDir
     const pinned = project ?? (await $.env.get('COMPOUND_PROJECT'))
     if (pinned) env.COMPOUND_PROJECT = pinned
-    const argv = [await cliPath($), ...args]
+    const argv = [await runner($), ...args]
     const cwd = await projectRoot($)
     began = Date.now()
     const done = await $.process.run(argv, { cwd, env, timeoutMs, ...(stdin === undefined ? {} : { stdin }) })
@@ -304,6 +324,84 @@ async function spawn($: EngineInterface, args: readonly string[], stdin?: string
     }
     return { code: NOT_STARTED, stdout: '', stderr: said(err) }
   }
+}
+
+// The guard's check. When it has not answered after BUDGET.checkAgain a second try is
+// started beside it, so a stall that holds one process does not leave the call unguarded.
+// The first try that answers, or fails for another reason than time, is the answer; the
+// other ends by itself or at its budget. Both late is ONE timeout of `check` (`stalled`).
+async function checkCall($: EngineInterface, sid: string, stdin: string): Promise<Ran> {
+  const late = stalled.get(sid)?.get('check') ?? 0
+  if ((checkRests.get(sid) ?? 0) > (await $.clock.now())) return { code: SKIPPED, stdout: '', stderr: 'compound check ran out of time and is resting' }
+  let timer: Timer | undefined
+  const ran = await new Promise<Ran>(resolve => {
+    let started = 0
+    let stopped = 0
+    const start = (): void => {
+      if (started === 2) return
+      started += 1
+      void spawn($, ['check', '--guards'], stdin, undefined, BUDGET.check, false).then(one => {
+        if (one.code !== TIMED_OUT) return resolve(one)
+        stopped += 1
+        if (stopped === 2) resolve(one)
+        else start()
+      })
+    }
+    start()
+    try {
+      timer = $.clock.after(BUDGET.checkAgain, start)
+    } catch {
+      // No timer: the second try starts when the first is stopped.
+    }
+  })
+  timer?.cancel()
+  if (ran.code !== TIMED_OUT) {
+    stalled.get(sid)?.delete('check')
+    return ran
+  }
+  stalled.set(sid, (stalled.get(sid) ?? new Map<string, number>()).set('check', late + 1))
+  const rests = late + 1 >= stallsAllowed('check')
+  if (rests) checkRests.set(sid, (await $.clock.now()) + BUDGET.checkRest)
+  const left = rests ? `; it rests for ${BUDGET.checkRest / 1000} s` : ''
+  return { ...ran, stderr: `compound check, tried twice, did not answer within ${BUDGET.check} ms and was stopped${left}` }
+}
+
+// Writes one event through `compound log`, after the events before it. The answer is the
+// CLI's when it comes within BUDGET.call. When it does not, the answer is `undefined` and
+// the hook goes on while the event is still being written; until the log has caught up, the
+// events after it wait their turn and no hook waits for them. `failed` is told when an
+// event could not be written in the end.
+async function append($: EngineInterface, event: Record<string, unknown>, flags: readonly string[], failed: (ran: Ran) => Promise<void>): Promise<Ran | undefined> {
+  const at = Date.now()
+  let timer: Timer | undefined
+  const write = writing.then(() => {
+    // The CLI stamps the time. An event that waited its turn keeps the time it happened.
+    const late = Date.now() - at >= 1000 ? { ts: new Date(at).toISOString().replace(/\.\d+Z$/, 'Z') } : {}
+    return spawn($, ['log', ...flags], JSON.stringify({ ...late, ...event }), undefined, BUDGET.log, false)
+  })
+  writing = write
+  const settled = write.then(async ran => {
+    timer?.cancel()
+    if (writing === write) logBehind = false
+    boardStale($)
+    if (ran.code !== 0) await failed(ran)
+    return ran
+  })
+  if (logBehind) {
+    void settled.catch(() => undefined)
+    return undefined
+  }
+  const waited = new Promise<undefined>(resolve => {
+    try {
+      timer = $.clock.after(BUDGET.call, () => {
+        logBehind = true
+        resolve(undefined)
+      })
+    } catch {
+      // No timer: the hook waits for the write.
+    }
+  })
+  return Promise.race([settled, waited])
 }
 
 // ---- what the person sees: the band and the pane ----------------------------------------
@@ -579,16 +677,14 @@ async function fail($: EngineInterface, where: string, err: unknown): Promise<vo
   }
   // A failure of the drawing itself is not drawn: that is the one thing that could loop.
   if (!where.startsWith('ui.')) await paint($, band => erred(band, untold(sid)))
-  const logged = await spawn($, ['log'], JSON.stringify({ type: 'error', where, message }))
-  boardStale($)
-  if (logged.code !== 0) {
+  await append($, { type: 'error', where, message }, [], async logged => {
     // The log itself failing is one failure of the session, however many events it loses.
-    const id = `${sid}\u0000cli.log\u0000${logged.code === SKIPPED ? TIMED_OUT : logged.code}`
-    if (!failedOnce.has(id)) {
-      failedOnce.add(id)
-      kept.push({ where: 'cli.log', message: oneLine(why(logged), 300) })
-    }
-  }
+    const id = `${sid}\u0000cli.log\u0000${logged.code}`
+    if (failedOnce.has(id)) return
+    failedOnce.add(id)
+    // The list this failure was kept in may have been told and dropped since.
+    failures.set(sid, [...(failures.get(sid) ?? []), { where: 'cli.log', message: oneLine(why(logged), 300) }])
+  })
 }
 
 // A failure that would repeat on every call (an unusable claims directory, a guard check
@@ -650,23 +746,16 @@ async function cli($: EngineInterface, args: readonly string[], stdin?: string, 
   return undefined
 }
 
-// Appends one event. The CLI fills in `ts`, `session` and `project`.
+// Appends one event. The CLI fills in `session` and `project`.
 async function log($: EngineInterface, event: Record<string, unknown>): Promise<void> {
-  const ran = await spawn($, ['log'], JSON.stringify(event))
-  if (ran.code !== 0) await cliFailed($, 'log', ran)
-  boardStale($)
+  await append($, event, [], ran => cliFailed($, 'log', ran))
 }
 
 // Appends one event and answers it as the CLI wrote it, with the fields the CLI filled in,
-// or undefined when the CLI did not say. One call, the one `log` makes anyway.
+// or undefined when the CLI did not say in time. One call, the one `log` makes anyway.
 async function written($: EngineInterface, event: Record<string, unknown>): Promise<Event | undefined> {
-  const ran = await spawn($, ['log', '--json'], JSON.stringify(event))
-  boardStale($)
-  if (ran.code !== 0) {
-    await cliFailed($, 'log', ran)
-    return undefined
-  }
-  return parseLogged(ran.stdout)
+  const ran = await append($, event, ['--json'], failed => cliFailed($, 'log', failed))
+  return ran === undefined || ran.code !== 0 ? undefined : parseLogged(ran.stdout)
 }
 
 async function events($: EngineInterface, args: readonly string[], timeoutMs: number = BUDGET.call): Promise<Event[] | undefined> {
@@ -1197,6 +1286,7 @@ async function onPrompt($: EngineInterface, raw: string, kind: string | undefine
     await paint($, (band, now) => watched(newTurn(band), holding, now))
     // A new turn: a subcommand that ran out of time is tried again, and so is the check.
     stalled.delete(sid)
+    checkRests.delete(sid)
     noGuards.delete(sid)
     guardTools.delete(sid)
   }
@@ -1248,9 +1338,9 @@ async function guard($: EngineInterface, sid: string, loop: string, tool: string
   const applies = guardTools.get(sid)
   if (applies !== undefined && !applies.has(tool)) return undefined
   const began = Date.now()
-  // The call waits for this child, so it gets a short time. A check that does not answer,
-  // or fails, is killed and the call runs: the guard fails open. The next call is checked
-  // again, unless two checks in a row did not answer: then `check` rests until a prompt.
+  // The call waits for this, so it gets a short time (`checkCall`). When neither try
+  // answers, or the check fails, the call runs: the guard fails open. The next call is
+  // checked again, unless this happened twice in a row: then `check` rests for a while.
   // The band's spinner shows only for a check slow enough to notice: a fast one changes
   // no state and adds nothing to the call.
   checks += 1
@@ -1273,7 +1363,7 @@ async function guard($: EngineInterface, sid: string, loop: string, tool: string
     } catch {
       cwd = undefined
     }
-    ran = await spawn($, ['check', '--guards'], JSON.stringify({ tool, input, ...(cwd === undefined ? {} : { cwd }) }), undefined, BUDGET.check)
+    ran = await checkCall($, sid, JSON.stringify({ tool, input, ...(cwd === undefined ? {} : { cwd }) }))
   } finally {
     late?.cancel()
     if (shown !== undefined) {
@@ -1283,9 +1373,9 @@ async function guard($: EngineInterface, sid: string, loop: string, tool: string
   }
   if (ran.code === SKIPPED) return undefined
   if (ran.code === TIMED_OUT) {
-    // One late check costs its own call the guard; a second in a row costs the turn's.
+    // A check whose two tries are late costs its own call the guard; a second in a row costs those of the next 30 s.
     const off = (stalled.get(sid)?.get('check') ?? 0) >= stallsAllowed('check')
-    await failOnce($, sid, 'guard.check', `${why(ran)}; ${off ? 'the calls of this turn run unguarded from here' : 'that call ran unguarded, and the next one is checked'}`, off ? 'off' : 'late')
+    await failOnce($, sid, 'guard.check', `${why(ran)}; ${off ? 'calls run unguarded until then' : 'that call ran unguarded, and the next one is checked'}`, off ? 'off' : 'late')
     return undefined
   }
   if (ran.code !== 0) {

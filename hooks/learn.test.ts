@@ -52,7 +52,7 @@ function world(on: On, env: Record<string, string> = {}): World {
     const argv = [...e.argv]
     w.calls.push(argv)
     w.runs.push({ argv, timeoutMs: e.init?.timeoutMs, env: { ...(e.init?.env ?? {}) } })
-    const verb = argv[0]?.endsWith('/compound') ? argv[1] : argv[0]
+    const verb = /\/compound(-mod)?$/.test(argv[0] ?? '') ? argv[1] : argv[0]
     const done = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: exitCode === 0 ? '' : 'compound: failed', isStdoutTruncated: false, isStderrTruncated: false } })
     if (verb === 'insights') return w.start().then(r => done(r.stdout, r.code))
     if (verb === 'log') {

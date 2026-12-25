@@ -560,10 +560,12 @@ agent loop sends afterwards is logged as a `retry` event that says whether it is
 refused call again (see "After a refusal" under "Seeing it work"). That event is written
 once the call has run, so the call does not wait for it.
 
-The call waits for `compound check`, so the check gets 1500 ms. A check that has not
-answered by then is killed and that call runs unguarded; the next call is checked again.
-When two checks in a row do not answer, `check` is not called again in that turn. An
-`error` is logged once per session for each of the two (see "The CLI's time").
+The call waits for `compound check`, so the check gets 2000 ms. One that has not answered
+after 1000 ms is started a second time beside the first, with 2000 ms of its own, and the
+first answer is used. When neither answers, 3 seconds after the first began, that call runs
+unguarded and the next one is checked again. When this happens to two calls in a row,
+`check` rests for 30 seconds, or until the next typed prompt, and is then tried again. An `error` is logged once per session for each of
+the two (see "The CLI's time").
 
 ### 3. Recall: a tool call failed
 
@@ -1020,7 +1022,8 @@ killed:
 
 | Where the call is made | Budget |
 |-|-|
-| `check`, before a tool call | 1500 ms |
+| `check`, before a tool call | 2000 ms, and a second try, 1000 ms after the first began, 2000 ms |
+| `log`, which writes an event | 15000 ms, of which a hook waits for 2000 ms |
 | `sh`, asked whether `compound` on `PATH` is the package's CLI, before a tool call that is one bare `compound ...` invocation, at most once in five minutes | 2000 ms |
 | any other call while a tool call or a stop waits, and `use` after a skill's prompt was expanded | 2000 ms |
 | at a typed prompt (the listing, `find`, the unsettled captures, `insights --start`), and the pane's `events --json`, `list --json` and `show --json` | 5000 ms |
@@ -1031,11 +1034,31 @@ and only once") gets two tries of 1000 ms, and the sweep of old claims 15000 ms,
 nothing waits for.
 
 A subcommand that ran out of time is not called again for the rest of the turn: the next
-typed prompt lets it be tried again. `check` is left alone only after two timeouts in a
-row, since one late answer is a moment's stall of the machine and giving up on it would
-leave every later call of the turn unguarded. What depended on it is skipped (a call runs
+typed prompt lets it be tried again. `check` is treated otherwise, since a turn can last
+hours and a busy minute must not leave the rest of it unguarded: after two calls in a row
+that got no answer from either try it rests for 30 seconds, and is then asked again. What depended on it is skipped (a call runs
 unguarded, a failure gets no recalled lesson, a stop is not refused). So a slow CLI
-costs a turn one budget per subcommand (two for `check`), not one per tool call.
+costs a turn one budget per subcommand (for `check`, 3 seconds in every 30 or so), not one
+per tool call.
+
+`log` is never given up for the turn, because an event that is not written is lost. The mod
+writes events one after another, in the order they happened. When one takes more than
+2000 ms the hook goes on and the write goes on behind it; until the log has caught up, the
+events after it wait their turn and no hook waits for them. An event that waited a second
+or more carries the time it happened. A session that ends while events are waiting loses
+those.
+
+The mod starts the CLI through `bin/compound-mod`, a few lines of `sh` that run
+`bin/compound` with the same arguments. Python compiles a program it is given by path on
+every run, and for `bin/compound` that is about 90 ms of CPU, half of a guard check; the
+launcher loads the file as an import does, so the bytecode is kept in `bin/__pycache__` and
+made again when the file changes. Where that directory cannot be written, or the launcher
+is not there, the CLI runs as before, only slower. Every message names `bin/compound`.
+
+`compound events` with `--session`, `--type` or `--unsettled` parses only the lines of the
+log that can matter to the question (they name the session, or a type of event it is
+about), since parsing is nearly all that reading a long log costs. What it prints is
+the same.
 
 Within `find --request` the prompt log's two searches have 2.5 s together. When they do not
 answer in that time, what the store holds is printed without them, `surfer` says so, and
@@ -1387,14 +1410,17 @@ a project's (a session started in the home directory) is read once, as the user'
 **A pattern is never run where it can hang the command.** A regular expression can be
 written to backtrack without end, on a call or on ten characters. The CLI compiles a
 pattern in its own process and runs it only in a child process that it abandons at a
-limit: for 200 ms when lessons are loaded, where each pattern is tried on the empty
+limit, 200 ms when lessons are loaded, where each pattern is tried on the empty
 string and three short probes (a pattern that matches them all would refuse every call,
-and one that does not finish is no guard), and for `COMPOUND_CHECK_BUDGET_MS` in `check`.
+and one that does not finish is no guard), and `COMPOUND_CHECK_BUDGET_MS` in `check`. Both
+are CPU time, which is what a pattern without end uses up: on a busy machine an ordinary
+pattern takes long by the clock, and a guard is not dropped for that until twice the
+limit has passed.
 In both, the patterns of the user and general levels are run before the project's, so a
 pattern in a repository cannot keep the user's own guards from being tested. A pattern
 that cannot be compiled, for any reason, is reported and ends no command. On the
 ordinary path the load costs one more process fork: `compound check` on a store of forty
-lessons, twelve of them guards, takes about 70 ms of the 1500 ms the mod gives it (the
+lessons, twelve of them guards, takes about 70 ms of the 2000 ms the mod gives it (the
 median of 20 runs on an Apple M2 Max).
 
 **A repository cannot stand in for the user.** A project lesson or skill that takes the
@@ -1548,7 +1574,7 @@ directory called `sk-learn-experiments`. A line already in the log is not rewrit
   and `use`, each of which only its own command writes. That is integrity against
   accident, and against a session settling its debt with `log`. It is not a defence
   against that process.
-- `compound check` that fails or does not answer in 1500 ms lets the call run (see
+- `compound check` that fails or does not answer in time lets the call run (see
   moment 2). The mod never blocks a turn on its own failure.
 - The masking of secrets in what is logged and sent to the judge is a lower bound.
 
@@ -2131,7 +2157,7 @@ A value of the wrong shape (not a whole number where one is expected) is the def
 | `COMPOUND_CLAUDE_DIR` | `~/.claude` | mod, CLI, installer | The Claude Code directory: `settings.json` and the user skills. `install.sh` reads it only for the default of `COMPOUND_HOME`. |
 | `COMPOUND_PROJECT` | the git top level of the working directory, else the working directory | mod, CLI | The project root. Setting it runs the CLI as that project from anywhere, which is how a lesson of another project is moved: `COMPOUND_PROJECT=<its project> compound promote <name> --to user`. |
 | `COMPOUND_NOW` | the clock | CLI | Pins the time: epoch seconds or an ISO 8601 time. For tests. |
-| `COMPOUND_CHECK_BUDGET_MS` | 500 | CLI | Milliseconds `compound check` spends matching patterns before it gives up on the ones not finished. The time starts once the lessons are loaded: reading and compiling them is not charged to it. |
+| `COMPOUND_CHECK_BUDGET_MS` | 500 | CLI | Milliseconds of CPU time (and twice as many by the clock) `compound check` spends matching patterns before it gives up on the ones not finished. The time starts once the lessons are loaded: reading and compiling them is not charged to it. |
 | `COMPOUND_UPSTREAM` | `ContextLab/claude-skill-compounder` | CLI | The `owner/repo` that `compound promote --to general` proposes to. A value that is not the default is published to only with `--yes --upstream <the same value>`. |
 | `COMPOUND_UPSTREAM_GIT` | unset | CLI | A git URL or a path. When set, `compound promote --to general --yes --upstream <the same value>` clones it and pushes the branch to it with git alone: no `gh`, no fork and no pull request, and the `promote` event's `url` is `<it>#<branch>`. Without `--upstream`, `--yes` exits 2 and sends nothing. For a pool kept somewhere other than GitHub, and for the tests, which publish to a local bare repository. |
 | `COMPOUND_SURFER` | `surfer` on `PATH` | CLI | The history-surfer executable that `find` and `status` run. |
