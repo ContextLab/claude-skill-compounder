@@ -72,11 +72,12 @@ import {
 // writes an event that way and sets the status entry.
 //
 // EVERY CLI CALL HAS A BUDGET (./render BUDGET): 2 s on a tool-call or stop path, 5 s at a
-// typed prompt. Before a tool call the mod makes ONE call, `check`, and no listing; a check
-// that has not answered after 1 s is started a second time beside the first, and the first
-// answer is used. A subcommand that ran out of time is not called again
-// until the next typed prompt (`stalled`), and `check`, late for two calls in a row, rests
-// for 30 s: a turn can last hours, and a busy minute must not leave the rest unguarded. AN EVENT IS NOT LOST TO A SLOW `log`:
+// typed prompt, and 8 s for a guard. Before a tool call the mod asks ONE thing, `check`, and
+// makes no listing; a check that has not answered after 1 s is started a second time beside
+// the first, and the first answer is used. A subcommand that ran out of time rests for 30 s, or until
+// the next typed prompt (`rests`), and `check` does after two calls in a row: a turn can last
+// hours, and a busy minute must not cost the rest of it. The listing of the lessons goes on
+// behind a hook that waited 2 s for it, which then uses the last one it had (`lessons`). AN EVENT IS NOT LOST TO A SLOW `log`:
 // the hook goes on after 2 s, and the write goes on behind it (`append`). Every failure of the mod itself is
 // caught, logged as an `error`, and told to Claude at the next typed prompt. Lesson text is
 // only ever shown to Claude as a quotation (./render), never as the mod's own instruction.
@@ -159,8 +160,8 @@ const reports = new Map<string, number>()
 // The subcommands that ran out of time in a session's current turn. None of them is
 // called again until the next typed prompt starts a turn.
 const stalled = new Map<string, Map<string, number>>()
-// Until when a session's `check` rests, in the clock's milliseconds.
-const checkRests = new Map<string, number>()
+// Until when a subcommand rests in a session (`<session>\0<verb>`), in the clock's milliseconds.
+const rests = new Map<string, number>()
 // The sessions whose last `check` said that no lesson carries a pattern: nothing can hit,
 // so no call is made before a tool call. Forgotten at each typed prompt and whenever the
 // session runs a CLI command that changes the store.
@@ -210,8 +211,14 @@ const bandInView = new Map<string, boolean>()
 // The wait before the pane's data is read again, and how many checks were given an id.
 let boardWait: Timer | undefined
 let checks = 0
+// What the CLI last listed, here and in other projects. `at` is 0 once the store has changed:
+// it is asked for again, and is what a hook uses when the new listing is late.
 let listed: { at: number; root: string; items: Item[] } | undefined
 let elsewhere: { at: number; root: string; items: Item[] } | undefined
+// A listing being made. `late`: a hook has waited its time for it, and none waits again.
+type Flight<T> = { root: string; late: boolean; run: Promise<T> }
+let listing: Flight<Item[] | undefined> | undefined
+let knowing: Flight<Item[]> | undefined
 
 function nowS(): number {
   return Math.floor(Date.now() / 1000)
@@ -286,12 +293,27 @@ async function knobs($: EngineInterface): Promise<Knobs> {
   return (await readSettings($)).knobs
 }
 
+async function resting($: EngineInterface, sid: string, verb: string): Promise<boolean> {
+  const until = rests.get(`${sid}\u0000${verb}`)
+  return until !== undefined && until > (await $.clock.now())
+}
+
+// A subcommand ran out of time: counted, and rested when that was once too often. `left` is
+// what a report of it adds.
+async function wasLate($: EngineInterface, sid: string, verb: string): Promise<{ rests: boolean; left: string }> {
+  const late = (stalled.get(sid)?.get(verb) ?? 0) + 1
+  stalled.set(sid, (stalled.get(sid) ?? new Map<string, number>()).set(verb, late))
+  if (late < stallsAllowed(verb)) return { rests: false, left: '' }
+  rests.set(`${sid}\u0000${verb}`, (await $.clock.now()) + BUDGET.rest)
+  return { rests: true, left: `; it rests for ${BUDGET.rest / 1000} s` }
+}
+
 // One CLI call, with the session stamped on it and the three store locations passed
 // through when they are set. `project` runs it as another project. A call that is not
 // `counted` (the pane's own reads) neither marks its subcommand as out of time nor is
 // skipped for it. `timeoutMs` is its
 // budget: past it the child is killed and the answer is TIMED_OUT. A subcommand that did so
-// `stallsAllowed` times in a row is not started again in this turn (SKIPPED). Never rejects: a child that could not start is
+// `stallsAllowed` times in a row is not started again while it rests (SKIPPED). Never rejects: a child that could not start is
 // NOT_STARTED with the reason as its stderr.
 async function spawn($: EngineInterface, args: readonly string[], stdin?: string, project?: string, timeoutMs: number = BUDGET.call, counted = true): Promise<Ran> {
   const verb = args[0] ?? ''
@@ -299,9 +321,7 @@ async function spawn($: EngineInterface, args: readonly string[], stdin?: string
   let began = 0
   try {
     sid = await $.session.id()
-    if (counted && (stalled.get(sid)?.get(verb) ?? 0) >= stallsAllowed(verb)) {
-      return { code: SKIPPED, stdout: '', stderr: `compound ${verb} ran out of time earlier in this turn and is not called again in it` }
-    }
+    if (counted && (await resting($, sid, verb))) return { code: SKIPPED, stdout: '', stderr: `compound ${verb} ran out of time and is resting` }
     const env: Record<string, string> = { CLAUDE_CODE_SESSION_ID: sid }
     const home = await $.env.get('COMPOUND_HOME')
     if (home) env.COMPOUND_HOME = home
@@ -317,9 +337,7 @@ async function spawn($: EngineInterface, args: readonly string[], stdin?: string
     return { code: done.exitCode, stdout: done.stdout, stderr: done.stderr }
   } catch (err) {
     if (began > 0 && ranOut(Date.now() - began, timeoutMs)) {
-      const late = (stalled.get(sid)?.get(verb) ?? 0) + 1
-      if (counted && sid !== '') stalled.set(sid, (stalled.get(sid) ?? new Map<string, number>()).set(verb, late))
-      const left = counted && late >= stallsAllowed(verb) ? '; it is not called again in this turn' : ''
+      const left = counted ? (await wasLate($, sid, verb)).left : ''
       return { code: TIMED_OUT, stdout: '', stderr: `compound ${verb} did not answer within ${timeoutMs} ms and was stopped${left}` }
     }
     return { code: NOT_STARTED, stdout: '', stderr: said(err) }
@@ -329,29 +347,26 @@ async function spawn($: EngineInterface, args: readonly string[], stdin?: string
 // The guard's check. When it has not answered after BUDGET.checkAgain a second try is
 // started beside it, so a stall that holds one process does not leave the call unguarded.
 // The first try that answers, or fails for another reason than time, is the answer; the
-// other ends by itself or at its budget. Both late is ONE timeout of `check` (`stalled`).
+// other ends by itself or at its budget. Both end BUDGET.check after the first began. Both
+// late is ONE timeout of `check` (`stalled`).
 async function checkCall($: EngineInterface, sid: string, stdin: string): Promise<Ran> {
-  const late = stalled.get(sid)?.get('check') ?? 0
-  if ((checkRests.get(sid) ?? 0) > (await $.clock.now())) return { code: SKIPPED, stdout: '', stderr: 'compound check ran out of time and is resting' }
+  if (await resting($, sid, 'check')) return { code: SKIPPED, stdout: '', stderr: 'compound check ran out of time and is resting' }
   let timer: Timer | undefined
+  let started = 0
   const ran = await new Promise<Ran>(resolve => {
-    let started = 0
     let stopped = 0
-    const start = (): void => {
-      if (started === 2) return
+    const start = (limitMs: number): void => {
       started += 1
-      void spawn($, ['check', '--guards'], stdin, undefined, BUDGET.check, false).then(one => {
-        if (one.code !== TIMED_OUT) return resolve(one)
-        stopped += 1
-        if (stopped === 2) resolve(one)
-        else start()
+      void spawn($, ['check', '--guards'], stdin, undefined, limitMs, false).then(one => {
+        if (one.code === TIMED_OUT) stopped += 1
+        if (one.code !== TIMED_OUT || stopped === started) resolve(one)
       })
     }
-    start()
+    start(BUDGET.check)
     try {
-      timer = $.clock.after(BUDGET.checkAgain, start)
+      timer = $.clock.after(BUDGET.checkAgain, () => start(BUDGET.check - BUDGET.checkAgain))
     } catch {
-      // No timer: the second try starts when the first is stopped.
+      // No timer: there is one try.
     }
   })
   timer?.cancel()
@@ -359,11 +374,8 @@ async function checkCall($: EngineInterface, sid: string, stdin: string): Promis
     stalled.get(sid)?.delete('check')
     return ran
   }
-  stalled.set(sid, (stalled.get(sid) ?? new Map<string, number>()).set('check', late + 1))
-  const rests = late + 1 >= stallsAllowed('check')
-  if (rests) checkRests.set(sid, (await $.clock.now()) + BUDGET.checkRest)
-  const left = rests ? `; it rests for ${BUDGET.checkRest / 1000} s` : ''
-  return { ...ran, stderr: `compound check, tried twice, did not answer within ${BUDGET.check} ms and was stopped${left}` }
+  const { left } = await wasLate($, sid, 'check')
+  return { ...ran, stderr: `compound check${started > 1 ? ', tried twice,' : ''} did not answer within ${BUDGET.check} ms and was stopped${left}` }
 }
 
 // Writes one event through `compound log`, after the events before it. The answer is the
@@ -766,33 +778,81 @@ async function events($: EngineInterface, args: readonly string[], timeoutMs: nu
   return rows
 }
 
+// Waits for `flight` for `ms`, or to its end when no time is given. 'late': it had not ended
+// by then, and goes on.
+async function within<T>($: EngineInterface, flight: Flight<T>, ms: number | undefined): Promise<T | 'late'> {
+  if (ms === undefined) return flight.run
+  if (flight.late) return 'late'
+  let timer: Timer | undefined
+  const waited = new Promise<'late'>(resolve => {
+    try {
+      timer = $.clock.after(ms, () => {
+        flight.late = true
+        resolve('late')
+      })
+    } catch {
+      // No timer: the hook waits for the end.
+    }
+  })
+  try {
+    return await Promise.race([flight.run, waited])
+  } finally {
+    timer?.cancel()
+  }
+}
+
+// A hook went on without a listing, and had no earlier one to use. The listing that then
+// runs out of its own time is the same failure, and is not reported again.
+async function unlisted($: EngineInterface, ms: number): Promise<void> {
+  await failOnce($, await $.session.id(), 'cli.list', `compound list did not answer within ${ms} ms; it goes on, and until it has answered no recorded lesson is looked up`, 'timeout')
+}
+
 // Every lesson and skill at all three levels and the project's scripts, as the CLI lists
 // them. Cached for a minute. Asked for at a typed prompt and after a failed or fixing
-// call, never before a tool call.
-async function inventory($: EngineInterface, timeoutMs: number = BUDGET.call): Promise<Item[] | undefined> {
+// call, never before a tool call. One listing is made at a time. A hook that waited `waitMs`
+// for it uses the last one, and it goes on for the next hook.
+async function inventory($: EngineInterface, waitMs?: number): Promise<Item[] | undefined> {
   const root = await projectRoot($)
   if (listed !== undefined && listed.root === root && Date.now() - listed.at < INVENTORY_TTL_MS) return listed.items
-  const ran = await cli($, ['list', '--scripts', '--json'], undefined, [0], undefined, timeoutMs)
-  if (ran === undefined) return undefined
-  const items = parseInventory(ran.stdout)
-  if (items === undefined) {
-    await fail($, 'inventory.parse', `compound list --json printed something that is not a list: ${ran.stdout.slice(0, 200)}`)
-    return undefined
+  if (listing === undefined || listing.root !== root) {
+    const flight: Flight<Item[] | undefined> = { root, late: false, run: Promise.resolve(undefined) }
+    listing = flight
+    flight.run = (async () => {
+      try {
+        const ran = await cli($, ['list', '--scripts', '--json'], undefined, [0], undefined, BUDGET.list)
+        if (ran === undefined) return undefined
+        const items = parseInventory(ran.stdout)
+        // A listing the store changed under is not kept (`forgetInventory`).
+        if (items === undefined) await fail($, 'inventory.parse', `compound list --json printed something that is not a list: ${ran.stdout.slice(0, 200)}`)
+        else if (listing === flight) listed = { at: Date.now(), root, items }
+        return items
+      } finally {
+        if (listing === flight) listing = undefined
+      }
+    })()
+    void flight.run.catch(() => undefined)
   }
-  listed = { at: Date.now(), root, items }
-  return items
+  const got = await within($, listing, waitMs)
+  if (got !== 'late') return got
+  if (listed !== undefined && listed.root === root) return listed.items
+  await unlisted($, waitMs ?? BUDGET.list)
+  return undefined
 }
 
 // Project-level lessons recorded in other projects, found through the log's `learn` events
-// and listed by the CLI run as each of those projects. Only a failed call asks for these.
+// and listed by the CLI run as each of those projects. The first prompt long enough for a reuse
+// check starts this, behind it, and a failed call or a fix asks for it when it is a minute old.
+// The projects are listed side by side.
 async function lessonsElsewhere($: EngineInterface, have: readonly Item[]): Promise<Item[]> {
   const root = await projectRoot($)
   if (elsewhere !== undefined && elsewhere.root === root && Date.now() - elsewhere.at < INVENTORY_TTL_MS) return elsewhere.items
-  const learned = await events($, ['--type', 'learn'])
+  const learned = await events($, ['--type', 'learn'], BUDGET.list)
+  if (learned === undefined) return elsewhere?.root === root ? elsewhere.items : []
   const out: Item[] = []
-  for (const other of otherProjects(learned ?? [], new Set(have.map(i => i.name)), OTHER_PROJECTS)) {
+  const others = otherProjects(learned, new Set(have.map(i => i.name)), OTHER_PROJECTS)
+  const replies = await Promise.all(others.map(async other => ({ other, ran: await spawn($, ['list', '--level', 'project', '--json'], undefined, other.project, BUDGET.list) })))
+  for (const { other, ran } of replies) {
     // Exit 2 is a project that is gone or unreadable now: its lessons are simply not offered.
-    const ran = await spawn($, ['list', '--level', 'project', '--json'], undefined, other.project)
     if (ran.code !== 0) continue
     for (const item of parseInventory(ran.stdout) ?? []) {
       if (item.kind === 'lesson' && other.names.includes(item.name) && !out.some(o => o.name === item.name)) {
@@ -806,8 +866,10 @@ async function lessonsElsewhere($: EngineInterface, have: readonly Item[]): Prom
 
 // The store changed: what was listed, and what was known about guards, is asked again.
 function forgetInventory(sid: string): void {
-  listed = undefined
-  elsewhere = undefined
+  if (listed !== undefined) listed.at = 0
+  if (elsewhere !== undefined) elsewhere.at = 0
+  listing = undefined
+  knowing = undefined
   noGuards.delete(sid)
   guardTools.delete(sid)
   recalledFor.delete(sid)
@@ -918,7 +980,7 @@ async function claimsRoot($: EngineInterface): Promise<string | undefined> {
   return `${strip(home)}/claims`
 }
 
-async function claim($: EngineInterface, sid: string, key: string, unless?: string): Promise<Claim> {
+async function claim($: EngineInterface, sid: string, key: string, unless?: string, tryMs: number = BUDGET.claim): Promise<Claim> {
   const id = `${sid}\u0000${key}`
   if (claimed.has(id)) return 'taken'
   if (unless !== undefined && claimed.has(`${sid}\u0000${unless}`)) return 'taken'
@@ -931,12 +993,12 @@ async function claim($: EngineInterface, sid: string, key: string, unless?: stri
       return 'unusable'
     }
     const args = [`${root}/${safe(sid)}`, safe(key), ...(unless === undefined ? [] : [safe(unless)])]
-    let ran = await claimTry($, args)
+    let ran = await claimTry($, args, tryMs)
     const stopped = ran === undefined
-    if (ran === undefined) ran = await claimTry($, args)
+    if (ran === undefined) ran = await claimTry($, args, tryMs)
     sweepClaims($, sid, root)
     if (ran === undefined) {
-      await failOnce($, sid, 'claim', `the claim was not made within ${BUDGET.claim} ms, twice; what needed it was not refused`, 'timeout')
+      await failOnce($, sid, 'claim', `the claim was not made within ${tryMs} ms, twice; what needed it was not refused`, 'timeout')
       return 'unusable'
     }
     if (ran.exitCode === 0) return 'mine'
@@ -953,12 +1015,12 @@ async function claim($: EngineInterface, sid: string, key: string, unless?: stri
 // One try at a claim: what the shell answered, or undefined when it was stopped at its
 // budget. It runs from `/`, since every path it is given is absolute and the session's own
 // directory may be gone (a removed worktree), where no child can be started.
-async function claimTry($: EngineInterface, args: readonly string[]): Promise<{ exitCode: number; stderr: string } | undefined> {
+async function claimTry($: EngineInterface, args: readonly string[], limitMs: number): Promise<{ exitCode: number; stderr: string } | undefined> {
   const began = Date.now()
   try {
-    return await $.process.run([SH, '-c', CLAIM_SH, 'sh', ...args], { cwd: '/', timeoutMs: BUDGET.claim })
+    return await $.process.run([SH, '-c', CLAIM_SH, 'sh', ...args], { cwd: '/', timeoutMs: limitMs })
   } catch (err) {
-    if (ranOut(Date.now() - began, BUDGET.claim)) return undefined
+    if (ranOut(Date.now() - began, limitMs)) return undefined
     throw err
   }
 }
@@ -997,8 +1059,8 @@ async function lastStop($: EngineInterface, sid: string, name: string): Promise<
 }
 
 // For a refusal: act only when the claim is on record, and not when `unless` is.
-async function mayRefuse($: EngineInterface, sid: string, key: string, unless?: string): Promise<boolean> {
-  return (await claim($, sid, key, unless)) === 'mine'
+async function mayRefuse($: EngineInterface, sid: string, key: string, unless?: string, tryMs?: number): Promise<boolean> {
+  return (await claim($, sid, key, unless, tryMs)) === 'mine'
 }
 
 async function registerCommand($: EngineInterface): Promise<void> {
@@ -1141,11 +1203,11 @@ async function reuseCheck($: EngineInterface, sid: string, text: string, k: Knob
 }
 
 async function reuseJudged($: EngineInterface, sid: string, text: string, request: string, began: number, k: Knobs): Promise<string> {
-  const listing = await inventory($, BUDGET.prompt)
+  const known = await inventory($, BUDGET.prompt)
   // The listing also says whether any lesson carries a pattern or a probe, so the guard need not ask.
-  if (listing !== undefined && !listing.some(i => i.match.length > 0 || i.probe !== undefined)) noGuards.add(sid)
+  if (known !== undefined && !known.some(i => i.match.length > 0 || i.probe !== undefined)) noGuards.add(sid)
   // The same listing gives the greeting its counts: no call is made for them.
-  if (listing !== undefined) await paint($, band => inventoried(band, listing.filter(i => i.kind === 'lesson').length, listing.filter(i => i.match.length > 0).length))
+  if (known !== undefined) await paint($, band => inventoried(band, known.filter(i => i.kind === 'lesson').length, known.filter(i => i.match.length > 0).length))
   const found = await gathered($, sid, text, request)
   if (found === undefined) return ''
   const { items, earlier: candidates, memo } = found
@@ -1286,7 +1348,7 @@ async function onPrompt($: EngineInterface, raw: string, kind: string | undefine
     await paint($, (band, now) => watched(newTurn(band), holding, now))
     // A new turn: a subcommand that ran out of time is tried again, and so is the check.
     stalled.delete(sid)
-    checkRests.delete(sid)
+    for (const id of [...rests.keys()]) if (id.startsWith(`${sid}\u0000`)) rests.delete(id)
     noGuards.delete(sid)
     guardTools.delete(sid)
   }
@@ -1317,6 +1379,9 @@ async function onPrompt($: EngineInterface, raw: string, kind: string | undefine
     await paint($, (band, now) => greeted(band, now))
     return out
   }
+  // The listing a failed call will need, other projects included, is started here: those are
+  // several CLI calls, more than a failure can wait for on a busy machine.
+  if (elsewhere?.root !== (await projectRoot($))) void lessons($).catch(() => undefined)
   try {
     const reuse = await reuseCheck($, sid, text, k)
     if (reuse !== '') out.push(reuse)
@@ -1400,9 +1465,11 @@ async function guard($: EngineInterface, sid: string, loop: string, tool: string
   // pattern, and it refuses nothing more in that session. A hit that is sure (a probe read
   // the files: the call cannot run as written) has no override.
   const whole = callText(tool, input)
+  // The claim gets what the check left of the guard's time, in two tries.
+  const claimMs = () => Math.max(BUDGET.claim, Math.floor((BUDGET.check - (Date.now() - began)) / 2))
   const fresh = []
   for (const h of hits) {
-    if (await mayRefuse($, sid, `guard-${h.name}-${digest(whole.trim())}`, h.sure === true ? undefined : `override-${h.name}`)) fresh.push(h)
+    if (await mayRefuse($, sid, `guard-${h.name}-${digest(whole.trim())}`, h.sure === true ? undefined : `override-${h.name}`, claimMs())) fresh.push(h)
   }
   const first = fresh[0]
   if (first === undefined) return undefined
@@ -1551,9 +1618,27 @@ async function recurred($: EngineInterface, sid: string, found: Item, tool: stri
   return out
 }
 
-async function lessons($: EngineInterface): Promise<Item[]> {
-  const here = ((await inventory($)) ?? []).filter(i => i.kind === 'lesson')
-  return [...here, ...(await lessonsElsewhere($, here))]
+async function lessons($: EngineInterface, waitMs?: number): Promise<Item[]> {
+  const root = await projectRoot($)
+  const known = await inventory($, waitMs)
+  // This project's own listing does not answer: no more is asked of a CLI that is that late.
+  if (known === undefined) return elsewhere?.root === root ? elsewhere.items : []
+  const here = known.filter(i => i.kind === 'lesson')
+  if (knowing === undefined || knowing.root !== root) {
+    const flight: Flight<Item[]> = { root, late: false, run: Promise.resolve([]) }
+    knowing = flight
+    flight.run = (async () => {
+      try {
+        return await lessonsElsewhere($, here)
+      } finally {
+        if (knowing === flight) knowing = undefined
+      }
+    })()
+    void flight.run.catch(() => undefined)
+  }
+  // Other projects get a wait of their own; late, the ones listed before are used.
+  const got = await within($, knowing, waitMs)
+  return [...here, ...(got !== 'late' ? got : elsewhere?.root === root ? elsewhere.items : [])]
 }
 
 // Whether a failed call's failure was met in an earlier session: the CLI reduces the error
@@ -1585,7 +1670,7 @@ async function onFailure($: EngineInterface, sid: string, key: string, tool: str
     await watch($, sid)
     return out
   }
-  const known = await lessons($)
+  const known = await lessons($, BUDGET.call)
   const k = await knobs($)
   let hit: Item | undefined
   let ms = 0
@@ -1756,7 +1841,8 @@ async function judgeFix($: EngineInterface, sid: string, key: string, tool: stri
     await paint($, band => unfixed(band))
     await watch($, sid)
   }
-  const known = await lessons($)
+  // The stop waits for this question, so it waits for the listing no longer than a stop may.
+  const known = await lessons($, BUDGET.call)
   const k = await knobs($)
   await paint($, (band, now) => stepped(band, 'fixed', now))
   const reply = await during($, 'fix', () => ask($, fixPrompt(pair, known), k))

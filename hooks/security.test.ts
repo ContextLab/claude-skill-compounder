@@ -285,7 +285,7 @@ function world(on: On, env: Record<string, string> = {}): World {
   return w
 }
 
-test('through the hooks: output that poses as the mod is quoted in the capture, and at the stop', async ($, on) => {
+test('through the hooks: output that poses as the mod is quoted in the capture, and at the stop', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
   const clock = mock.clock(on, { now: 1_800_000_000_000 })
   // A file the command printed carries a shell-error line, a marker and an instruction.
@@ -416,7 +416,7 @@ test('no control character is in what the pane draws, whatever the status and th
   for (const line of failed) for (const seg of line) expect(UNDRAWN.test(seg.text)).toBe(false)
 })
 
-test('through the hooks: every text the band and the pane hand a surface is free of control characters', async ($, on) => {
+test('through the hooks: every text the band and the pane hand a surface is free of control characters', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on, { COMPOUND_QUIET: '', PANE: '1' })
   mock.clock(on, { now: 1_800_000_000_000 })
   w.status = PAINTED_STATUS

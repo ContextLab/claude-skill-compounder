@@ -91,7 +91,7 @@ const NO_MATCH: Answer = { text: 'Exit code 1\n(eval):1: no matches found: *.nop
 
 // ---- a recalled failure and the failure held before it ----
 
-test('a failure that a lesson is recalled for leaves an earlier held failure held: its fix is still captured', async ($, on) => {
+test('a failure that a lesson is recalled for leaves an earlier held failure held: its fix is still captured', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
   const clock = mock.clock(on, { now: T0 })
   const ui = await $.ui.mount({ plugin: 'compound', surface: 'terminal', component: 'AbovePrompt', props: BAND })
@@ -151,7 +151,7 @@ test('the held call itself, failing again with a lesson recalled for it, is let 
   await ui.unmount()
 })
 
-test('a held failure still gets five judged successes and no more, whatever fails between them', async ($, on) => {
+test('a held failure still gets five judged successes and no more, whatever fails between them', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
   const clock = mock.clock(on, { now: T0 })
   await $.tool.call({ tool: 'Bash', command: './deploy.sh' })
@@ -169,7 +169,7 @@ test('a held failure still gets five judged successes and no more, whatever fail
 
 // ---- the band while a failure is held ----
 
-test('while a failure is held the row shows it: dim once it is old, never empty, and with no timer running', async ($, on) => {
+test('while a failure is held the row shows it: dim once it is old, never empty, and with no timer running', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
   const clock = mock.clock(on, { now: T0 })
   const ui = await $.ui.mount({ plugin: 'compound', surface: 'terminal', component: 'AbovePrompt', props: BAND })

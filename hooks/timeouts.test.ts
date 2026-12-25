@@ -28,8 +28,13 @@ type World = {
   slowCheck: (n: number) => boolean
   // What the nth `log` waits for before it writes, and the budget each was given.
   slowLog: (n: number) => Promise<void> | undefined
+  // The same for the nth `list`, and how many there were.
+  slowList: (n: number) => Promise<void> | undefined
+  lists: number
+  learnt: number
   logLimits: (number | undefined)[]
   shells: Shell[]
+  shellLimits: { key: string; ms: number | undefined }[]
   // Whether the nth run of /bin/sh hangs until it is killed.
   slowShell: (n: number, shell: Shell) => boolean
   // What a claim that ran answers: 0 it is made, 1 it was there.
@@ -44,7 +49,7 @@ const killed = (ms: number): Promise<never> => new Promise((_resolve, reject) =>
 function world(on: On, env: Record<string, string> = {}): World {
   worlds += 1
   const n = worlds
-  const w: World = { logged: [], asked: 0, cut: 0, model: () => NONE, checks: 0, slowCheck: () => false, slowLog: () => undefined, logLimits: [], shells: [], slowShell: () => false, claimExit: 0 }
+  const w: World = { logged: [], asked: 0, cut: 0, model: () => NONE, checks: 0, slowCheck: () => false, slowLog: () => undefined, slowList: () => undefined, lists: 0, learnt: 0, logLimits: [], shells: [], shellLimits: [], slowShell: () => false, claimExit: 0 }
   mock.env(on, { HOME: '/home/me', COMPOUND_HOME: '/home/me/compound', COMPOUND_PROMPT_MIN_CHARS: '100000', ...env })
   on('session.id', () => ({ value: `timeouts-${n}` }))
   on('session.root', () => ({ value: `/work/timeouts-${n}` }))
@@ -61,6 +66,7 @@ function world(on: On, env: Record<string, string> = {}): World {
     if (argv[0] === '/bin/sh') {
       const shell = { script: argv[2] ?? '', key: argv[5] ?? '', cwd: e.init?.cwd }
       w.shells.push(shell)
+      w.shellLimits.push({ key: shell.key, ms: e.init?.timeoutMs })
       if (w.slowShell(w.shells.length, shell)) return killed(e.init?.timeoutMs ?? 0)
       return done('', shell.script.includes('mkdir') ? w.claimExit : 0)
     }
@@ -74,13 +80,20 @@ function world(on: On, env: Record<string, string> = {}): World {
       const slow = w.slowLog(w.logLimits.length)
       return slow === undefined ? write() : slow.then(write)
     }
-    if (verb === 'list') return done(LESSONS)
+    if (verb === 'list') {
+      w.lists += 1
+      const slow = w.slowList(w.lists)
+      return slow === undefined ? done(LESSONS) : slow.then(() => done(LESSONS))
+    }
     if (verb === 'check') {
       w.checks += 1
       if (w.slowCheck(w.checks)) return killed(e.init?.timeoutMs ?? 0)
       return done((e.init?.stdin ?? '').includes('rm -rf') ? HIT : NO_HIT)
     }
+    if (verb === 'events' && argv.includes('learn')) w.learnt += 1
     if (verb === 'events') return done('[]')
+    // What `compound find --request --json` prints when nothing matches.
+    if (verb === 'find') return done('{"words": ["zzz", "rotate", "logs"], "items": [], "floor": 99.0, "prompts": []}')
     return done('')
   })
   on('model.complete', (_$, e, next) => {
@@ -120,7 +133,7 @@ const typed = (text: string) => ({ text, wait: false, origin: { kind: 'composer'
 
 // ---- the judge ----
 
-test('a judge call that hangs is asked a second time at half the limit, and the second answer is used', async ($, on) => {
+test('a judge call that hangs is asked a second time at half the limit, and the second answer is used', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
   const clock = timed(w, on)
   w.model = n => (n === 1 ? 'hang' : '{"name":"no-rm-rf"}')
@@ -136,7 +149,7 @@ test('a judge call that hangs is asked a second time at half the limit, and the 
   expect(of(w, 'error')).toEqual([])
 })
 
-test('a judge that answers in time is asked once', async ($, on) => {
+test('a judge that answers in time is asked once', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
   const clock = timed(w, on)
   await $.tool.call({ tool: 'Bash', command: './deploy.sh' })
@@ -145,7 +158,7 @@ test('a judge that answers in time is asked once', async ($, on) => {
   expect(of(w, 'judge').map(e => [e.verdict, 'tries' in e])).toEqual([['none', false]])
 })
 
-test('two calls that both hang end at the one limit, and one error says so', async ($, on) => {
+test('two calls that both hang end at the one limit, and one error says so', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
   const clock = timed(w, on)
   w.model = () => 'hang'
@@ -158,7 +171,7 @@ test('two calls that both hang end at the one limit, and one error says so', asy
   expect(of(w, 'error').map(e => e.where)).toEqual(['recall.judge'])
 })
 
-test('a second call that fails at once does not end the wait for the first', async ($, on) => {
+test('a second call that fails at once does not end the wait for the first', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
   const clock = timed(w, on)
   w.model = n => (n === 1 ? 'hang' : 'api-error')
@@ -214,11 +227,15 @@ test('a check that answers in time is made once', async ($, on) => {
   expect(w.checks).toBe(1)
 })
 
-test('one check whose two tries are stopped leaves only its own call unguarded', { timeoutMs: 15000 }, async ($, on) => {
+test('one check whose two tries are stopped leaves only its own call unguarded', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
-  timed(w, on)
+  const clock = timed(w, on)
   w.slowCheck = n => n <= 2
-  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).deny).toBe(undefined)
+  const began = Date.now()
+  const late = $.tool.call({ tool: 'Bash', command: 'ls' })
+  await clock.advance(BUDGET.checkAgain)
+  expect((await late).deny).toBe(undefined)
+  expect(Date.now() - began).toBeLessThan(BUDGET.check + 3000)
   const next = await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
   expect(w.checks).toBe(3)
   expect(next.deny).toContain('lesson=no-rm-rf')
@@ -226,37 +243,52 @@ test('one check whose two tries are stopped leaves only its own call unguarded',
   expect(String(of(w, 'error')[0]?.message)).toContain('ran unguarded')
 })
 
-test('two checks in a row stopped, both tries of each: check rests until the next prompt', { timeoutMs: 20000 }, async ($, on) => {
+test('two checks in a row stopped: check rests until the next prompt', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
   timed(w, on)
-  w.slowCheck = n => n <= 4
-  for (const command of ['ls', 'pwd', 'rm -rf build', 'date']) expect((await $.tool.call({ tool: 'Bash', command })).deny).toBe(undefined)
-  expect(w.checks).toBe(4)
+  // Asked side by side, so that the test waits once for the budget and not twice.
+  w.slowCheck = n => n <= 2
+  await Promise.all(['ls', 'pwd'].map(command => $.tool.call({ tool: 'Bash', command })))
+  for (const command of ['rm -rf build', 'date']) expect((await $.tool.call({ tool: 'Bash', command })).deny).toBe(undefined)
+  expect(w.checks).toBe(2)
   expect(of(w, 'error').map(e => String(e.message).includes('it rests for 30 s'))).toEqual([false, true])
   await $.prompt.submit(typed('carry on'))
   expect((await $.tool.call({ tool: 'Bash', command: 'rm -rf dist' })).deny).toContain('lesson=no-rm-rf')
 })
 
-test('a check that rests is asked again after 30 seconds of the same turn, and the calls are guarded again', { timeoutMs: 20000 }, async ($, on) => {
+test('a check that rests is asked again after 30 seconds of the same turn, and the calls are guarded again', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
   const clock = timed(w, on)
-  w.slowCheck = n => n <= 4
-  for (const command of ['ls', 'pwd']) await $.tool.call({ tool: 'Bash', command })
-  await clock.advance(BUDGET.checkRest - 1000)
+  w.slowCheck = n => n <= 2
+  await Promise.all(['ls', 'pwd'].map(command => $.tool.call({ tool: 'Bash', command })))
+  await clock.advance(BUDGET.rest - 1000)
   expect((await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })).deny).toBe(undefined)
-  expect(w.checks).toBe(4)
+  expect(w.checks).toBe(2)
   await clock.advance(1001)
   expect((await $.tool.call({ tool: 'Bash', command: 'rm -rf dist' })).deny).toContain('lesson=no-rm-rf')
-  expect(w.checks).toBe(5)
+  expect(w.checks).toBe(3)
 })
 
-test('a check that answers clears the count: two timeouts apart do not switch the guard off', { timeoutMs: 20000 }, async ($, on) => {
+test('a check that answers clears the count: two timeouts apart do not switch the guard off', { timeoutMs: 40000 }, async ($, on) => {
   const w = world(on)
   timed(w, on)
-  w.slowCheck = n => n <= 2 || n === 4 || n === 5
+  w.slowCheck = n => n === 1 || n === 3
   for (const command of ['ls', 'pwd', 'date']) await $.tool.call({ tool: 'Bash', command })
   expect((await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })).deny).toContain('lesson=no-rm-rf')
-  expect(w.checks).toBe(6)
+  expect(w.checks).toBe(4)
+})
+
+test('a claim that is late is given what the check left of the guard\'s time, and the refusal is made', { timeoutMs: 30000 }, async ($, on) => {
+  const w = world(on)
+  timed(w, on)
+  w.slowShell = (_n, s) => s.key.startsWith('guard-') && w.shells.filter(o => o.key === s.key).length === 1
+  expect((await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })).deny).toContain('lesson=no-rm-rf')
+  const limits = w.shellLimits.filter(l => l.key.startsWith('guard-')).map(l => l.ms ?? 0)
+  expect(limits.length).toBe(2)
+  for (const ms of limits) {
+    expect(ms).toBeGreaterThan(BUDGET.claim)
+    expect(ms).toBeLessThan(BUDGET.check / 2 + 1)
+  }
 })
 
 // ---- the log ----
@@ -293,6 +325,84 @@ test('an event gets longer to be written than a hook waits for it', async ($, on
   expect(w.logLimits.length).toBeGreaterThan(0)
   expect([...new Set(w.logLimits)]).toEqual([BUDGET.log])
   expect(BUDGET.log).toBeGreaterThan(BUDGET.call)
+})
+
+// ---- the listing ----
+
+test('a listing that is late costs a failed call two seconds once, goes on, and serves the next failure', async ($, on) => {
+  const w = world(on)
+  const clock = timed(w, on)
+  let release: () => void = () => undefined
+  w.slowList = n => (n === 1 ? new Promise<void>(resolve => (release = resolve)) : undefined)
+  w.model = () => '{"name":"no-rm-rf"}'
+  const first = $.tool.call({ tool: 'Bash', command: './deploy.sh' })
+  let isBack = false
+  void first.then(() => (isBack = true))
+  await clock.advance(BUDGET.call - 100)
+  expect(isBack).toBe(false)
+  await clock.advance(200)
+  await first
+  expect(w.asked).toBe(0)
+  expect(of(w, 'error').map(e => e.where)).toEqual(['cli.list'])
+  // Still behind: the next failure does not wait for it, and starts no second listing.
+  await $.tool.call({ tool: 'Bash', command: './deploy.sh --again' })
+  expect(w.lists).toBe(1)
+  release()
+  await new Promise<void>(resolve => later(resolve, 50))
+  const told = await $.tool.call({ tool: 'Bash', command: './deploy.sh --third' })
+  expect(w.lists).toBe(1)
+  expect(w.asked).toBe(1)
+  expect(JSON.stringify(told)).toContain('no-rm-rf')
+  expect(of(w, 'error').length).toBe(1)
+})
+
+test('a listing that is late after an earlier one: the earlier one is used, and nothing is reported', async ($, on) => {
+  const w = world(on)
+  const clock = timed(w, on)
+  w.model = () => '{"name":"no-rm-rf"}'
+  await $.tool.call({ tool: 'Bash', command: './deploy.sh' })
+  expect(w.asked).toBe(1)
+  // The session changes the store, so the lessons are listed again, and that hangs.
+  await $.tool.call({ tool: 'Bash', command: '/opt/compound/bin/compound rm some-lesson' })
+  const before = w.lists
+  w.slowList = () => new Promise<void>(() => undefined)
+  const call = $.tool.call({ tool: 'Bash', command: './deploy.sh --other' })
+  await clock.advance(BUDGET.call + 100)
+  await call
+  expect(w.lists).toBe(before + 1)
+  expect(of(w, 'recall').length).toBe(2)
+  expect(of(w, 'error')).toEqual([])
+})
+
+test('a prompt starts the listing a failure needs, and the first failure uses it', async ($, on) => {
+  const w = world(on, { COMPOUND_PROMPT_MIN_CHARS: '20' })
+  timed(w, on)
+  w.model = () => '{"name":"no-rm-rf"}'
+  await $.prompt.submit(typed('write a script that rotates the logs of every service each night and reports what it removed'))
+  await new Promise<void>(resolve => later(resolve, 50))
+  const before = w.lists
+  expect(before).toBeGreaterThan(0)
+  const told = await $.tool.call({ tool: 'Bash', command: './deploy.sh' })
+  expect(JSON.stringify(told)).toContain('no-rm-rf')
+  expect(w.lists).toBe(before)
+  expect(of(w, 'error')).toEqual([])
+})
+
+test('a listing that hangs does not hold the question whether a success was a fix', async ($, on) => {
+  const w = world(on)
+  const clock = timed(w, on)
+  w.slowList = () => new Promise<void>(() => undefined)
+  const failed = $.tool.call({ tool: 'Bash', command: './deploy.sh' })
+  await clock.advance(BUDGET.call + 100)
+  await failed
+  expect(w.asked).toBe(0)
+  // Nor is the log then asked for the lessons of other projects.
+  expect(w.learnt).toBe(0)
+  await $.tool.call({ tool: 'Bash', command: 'sh deploy.sh prod' })
+  await clock.advance(BUDGET.call + 100)
+  await new Promise<void>(resolve => later(resolve, 50))
+  expect(w.asked).toBe(1)
+  expect(w.lists).toBe(1)
 })
 
 // ---- the claims ----

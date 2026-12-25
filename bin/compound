@@ -663,9 +663,9 @@ CHECK_BUDGET_MS = 500
 # The limits on running patterns are there to stop one that backtracks without end, so they
 # are CPU time (`stop_after`). On a busy machine an ordinary pattern waits for a processor
 # far longer than it uses one, and a guard dropped for that would be missing just then. The
-# process that waits for the patterns gives up after this many times the limit: more, and a
-# pattern without end could hold `check` past what the mod waits, and every answer be lost.
-BUSY = 2
+# process that waits for the patterns gives up this many seconds later by the clock: vetting
+# and matching at that end still fit in the 8 s a tool call waits for its guard.
+GRACE_S = 1.5
 CHECK_TEXT_CAP = 20000
 # A lesson file is read by every command, and anyone who can commit to a repository can
 # write one there: what is read from it is bounded. A SKILL.md larger than this, more
@@ -1676,11 +1676,11 @@ def stop_after(seconds):
 
 def in_child(work, seconds):
     """The lines `work(report)` reported within `seconds` of CPU time, in order.
-    `work` runs in a forked child that is ended at that limit, and killed after BUSY times
-    as long by the clock: a regular expression that backtracks without end cannot be
+    `work` runs in a forked child that is ended at that limit, and killed GRACE_S
+    later by the clock: a regular expression that backtracks without end cannot be
     interrupted from inside the process that runs it. Where there is no fork, it runs here
     and is not limited."""
-    deadline = time.monotonic() + seconds * BUSY
+    deadline = time.monotonic() + seconds + GRACE_S
     lines = []
     if not hasattr(os, "fork"):
         work(lines.append)
@@ -2489,7 +2489,7 @@ def cmd_met(args):
     session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     out = {"sig": sig, "sessions": 0, "captured": False}
     if sig:
-        events, _bad = read_events()
+        events, _bad = read_events("type", ["met", "capture"])
         others = set(_text(event.get("session")) for event in events
                      if event.get("type") == "met" and event.get("sig") == sig and _text(event.get("session")))
         others.discard(session)
@@ -5277,7 +5277,7 @@ def cmd_list(args):
     if args.level:
         items = [item for item in items if item["level"] == args.level]
         unreadable = [row for row in unreadable if row["level"] == args.level]
-    events, _ = read_events()
+    events, _ = read_events("type", COUNT_TYPES)
     rows = annotate(items, events, project)
     if args.json:
         # The list stays a list of what reads; what does not is said on stderr.
@@ -5410,7 +5410,7 @@ def cmd_index(args):
     Code lists those itself."""
     project = project_root()
     items, _broken = scan(project)
-    events, _bad = read_events()
+    events, _bad = read_events("type", ["learn"])
     rows = []
     seen = set()
     for item in items:
@@ -5455,7 +5455,7 @@ def elsewhere_item(project, name):
     knows, or (None, None). `show` reads it when no lesson of that name is in force here:
     the index offers a session the lessons of the user's other projects, and a name it
     offers is one `show` prints."""
-    events, _bad = read_events()
+    events, _bad = read_events("type", ["learn"])
     for root, directory in holders(name, events, project):
         if os.path.realpath(root) == os.path.realpath(project):
             continue
@@ -5481,7 +5481,7 @@ def cmd_show(args):
     text = item.get("_text", "")
     files = sorted(name for name in os.listdir(item["path"]) if name != "SKILL.md" and not name.startswith("."))
     if args.json:
-        events, _ = read_events()
+        events, _ = read_events("type", COUNT_TYPES)
         row = annotate([item], events, project)[0]
         row["recalls_since"] = recalls_since(item, tally(events, [item], project)[0][1])
         row["guarded_in_session"] = guarded_in(events, item, project, os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
@@ -5959,7 +5959,7 @@ def cmd_find(args):
     # A lesson that does not apply on this machine, or that the user switched off, is not offered.
     items = [item for item in items if active(item)]
     candidates = items + scan_scripts(project)
-    events, _ = read_events()
+    events, _ = read_events("type", COUNT_TYPES)
     ranked, counts = rank_items(query, candidates, annotate(candidates, events, project))
     bar = floor
     if args.request and floor > 0 and ranked:
@@ -6062,7 +6062,7 @@ def run_guards(guards, text, seconds, shell=False):
     """(indexes that hit, indexes that did not finish, indexes never started).
 
     The matching runs in a forked child that reports each guard as it starts and as it
-    ends, and has `seconds` of CPU time (`stop_after`); the parent waits BUSY times as long
+    ends, and has `seconds` of CPU time (`stop_after`); the parent waits GRACE_S longer
     by the clock and then kills it. A regular expression that backtracks without end cannot be interrupted from inside
     the process that runs it, so it is run in one that can be abandoned."""
     started, ended, hits = [], [], []
@@ -6074,7 +6074,7 @@ def run_guards(guards, text, seconds, shell=False):
 
     if not guards:
         return hits, [], []
-    deadline = time.monotonic() + seconds * BUSY
+    deadline = time.monotonic() + seconds + GRACE_S
     if not hasattr(os, "fork"):
         _match_inline(guards, text, note, shell)
         return hits, [], []
@@ -6171,7 +6171,7 @@ def cmd_check(args=None, count=False):
         # The budget is for matching (and the probes after it), so it starts here, once the
         # lessons are read and compiled: loading them scales with the store and with how
         # busy the machine is, and charged to the budget it left no time to test any guard.
-        deadline = time.monotonic() + budget * BUSY
+        deadline = time.monotonic() + budget + GRACE_S
         hits, unfinished, never = run_guards([guarded[index]["match"] for index in order], text, budget,
                                              shell=tool == "Bash" and isinstance(payload, dict))
         hits, unfinished, never = ([order[index] for index in found] for found in (hits, unfinished, never))
@@ -7215,7 +7215,7 @@ def cmd_log(args):
         # Whether this recall counts, and whether it makes the lesson ineffective, is
         # decided here and nowhere else: see `recall_verdict`. A field the event already
         # carries is kept, as `ts` and `id` are.
-        verdict = recall_verdict(out, read_events()[0])
+        verdict = recall_verdict(out, read_events("type", COUNT_TYPES)[0])
         for key in ("counted", "ineffective"):
             if not isinstance(out.get(key), bool):
                 out[key] = verdict[key]

@@ -59,9 +59,11 @@ python3 tests/journeys/journey_<name>.py
 - `compound log` takes only the types the mod writes. A test that needs an event a command
   writes uses `seed_event` in `tests/test_support.py`, which refuses a store that is not
   in a temporary directory.
-- Before a tool call the mod makes one CLI call, `check`, and no listing. Every CLI call
-  the mod makes takes its budget from `BUDGET` in `hooks/render.ts`: 2 s at most while a
-  tool call or a stop waits, 5 s at most at a typed prompt.
+- Before a tool call the mod asks the CLI one thing, `check`, and makes no listing. A check
+  that has not answered after 1 s is started a second time beside the first, and a call
+  waits for its guard 8 s at most. Every other wait takes its limit from `BUDGET` in
+  `hooks/render.ts`: 2 s at most while a tool call or a stop waits, 5 s at most at a typed
+  prompt. A CLI call that is allowed longer (`log`, `list`) goes on behind the hook.
 - What the user is told about a `compound` command the session ran follows the event the
   command wrote, never the command's text.
 - Documentation describes what the package does now, for a reader who has never seen it.

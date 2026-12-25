@@ -583,10 +583,10 @@ prompts:
 A smaller store and a shorter prompt log cost less, and `compound report` prints the
 figures of your own log. compound never holds your work for long: a guard check that has
 not answered in 1 second is started again beside the first, and when neither has answered
-after 3 seconds the call runs. Any other check that makes a
+after 8 seconds the call runs. Any other check that makes a
 tool call or a stop wait has 2 seconds, a check at a typed prompt has 5, the model has
-`COMPOUND_JUDGE_TIMEOUT` seconds, and a CLI call that runs out is not tried again in that
-turn (the guard check: for 30 seconds, after two in a row). An event that is slow to be written goes on being
+`COMPOUND_JUDGE_TIMEOUT` seconds, and a CLI call that runs out is not tried again for 30
+seconds (the guard check: after two in a row). An event that is slow to be written goes on being
 written while the work goes on.
 
 ## Troubleshooting

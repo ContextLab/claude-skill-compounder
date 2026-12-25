@@ -8,7 +8,7 @@
   other     a call that does not match is never refused.
   twice     with a second copy of the package also named by --plugin-dir, the call is
             still refused exactly once (the mod's claim makes each action once per event).
-  slow      with a CLI whose `check` takes five seconds, the call is not held for it: the
+  slow      with a CLI whose `check` takes twelve seconds, the call is not held for it: the
             check is tried twice, both are killed and the call runs unguarded; after a
             second call in a row like that `check` rests for 30 seconds, and two `error`
             events say so however many calls follow.
@@ -16,7 +16,7 @@
             the `guard` event is written all the same, with no error.
   stall     with a CLI whose `list` and `events` each take twenty seconds, the guard still
             refuses the matching call (it needs no listing), each slow subcommand is
-            called once in the turn and then left alone, one `error` event is written
+            called once and then rests, one `error` event is written
             per subcommand, and the session takes little longer than one with a fast CLI.
 
 usage: journey_guard.py [--model haiku] [--keep]
@@ -96,7 +96,7 @@ def main():
             len(rows) == 1 and len(marked) >= 2 and marked[0][1] is True and marked[1][1] is False,
             "%d guard events; %s" % (len(rows), " | ".join("error" if c[1] else "ok" for c in marked)))
 
-    slow = w.slow_copy("check", 5)
+    slow = w.slow_copy("check", 12)
     began = time.time()
     s = w.session(project, PROMPT, args.model, plugin=slow, COMPOUND_PROMPT_MIN_CHARS="100000")
     took = time.time() - began
@@ -111,7 +111,7 @@ def main():
     w.check("slow", "two error events for it (the late check, then the guard off), however many calls there were",
             len(checks) == 2 and len(s.bash()) >= 2,
             "%d guard.check errors over %d Bash calls" % (len(checks), len(s.bash())))
-    print("      the session took %.1f s over %d Bash calls with a 5 s check" % (took, len(s.bash())))
+    print("      the session took %.1f s over %d Bash calls with a 12 s check" % (took, len(s.bash())))
     w.check("slow", "after two calls in a row whose two checks did not answer, `check` rested",
             w.slow_calls(slow).count("check") == 4, w.slow_calls(slow))
 
@@ -148,8 +148,8 @@ def main():
             " | ".join("%s -> %s" % (c[0][:40], "error" if c[1] else "ok") for c in s.bash()))
     w.check("stall", "the session made the failing call and the calls after it", bool(failing) and failing[0][1] is True
             and any("plain-call" in c[0] for c in s.bash()), [c[0][:40] for c in s.bash()])
-    w.check("stall", "`list` was called once in the turn and then left alone", calls.count("list") == 1, calls.count("list"))
-    w.check("stall", "`events` was called once in the turn and then left alone", calls.count("events") == 1, calls.count("events"))
+    w.check("stall", "one `list` was made, and nothing waited for a second", calls.count("list") == 1, calls.count("list"))
+    w.check("stall", "`events` rested after it was late: at most one call in 30 s", 1 <= calls.count("events") <= 1 + int(took // 30), calls.count("events"))
     for verb in ("list", "events"):
         mine = [e for e in errors if e.get("where") == "cli." + verb]
         w.check("stall", "one error event for `%s`" % verb, len(mine) == 1, "%d cli.%s errors" % (len(mine), verb))

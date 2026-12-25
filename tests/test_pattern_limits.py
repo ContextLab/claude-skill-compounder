@@ -30,7 +30,7 @@ class PatternLimitTest(unittest.TestCase):
             report("ended")
         began = time.monotonic()
         self.assertEqual(self.cli.in_child(work, 1.0), ["begun"])
-        self.assertLess(time.monotonic() - began, 1.0 * self.cli.BUSY + 5)
+        self.assertLess(time.monotonic() - began, 1.0 + self.cli.GRACE_S + 5)
 
     def test_a_child_that_only_waits_is_given_up_on(self):
         began = time.monotonic()

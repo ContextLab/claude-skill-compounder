@@ -148,7 +148,7 @@ function world(on: On, env: Record<string, string> = {}): World {
 const BAND = { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 10, bodyColumns: 95, scroll: { offset: 0, bodyRows: 10 }, view: {} }
 const PANE = { title: 'compound', isFocused: false, bodyColumns: 60, placement: 'inline' as const, scroll: { offset: 0, bodyRows: 30 }, view: {} }
 
-test('the band spins while the reuse check runs, shows what it found, fades, and then draws nothing', async ($, on) => {
+test('the band spins while the reuse check runs, shows what it found, fades, and then draws nothing', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
   const clock = mock.clock(on, { now: T0 })
   // The judge answers half a second in: until then the check is in flight.
@@ -207,7 +207,7 @@ test('the band spins while the reuse check runs, shows what it found, fades, and
 
 // The band redraws on its own only when its timer writes a frame: a spinner that does not
 // turn while the clock moves, and a note that does not fade, are a band with no timer.
-test('a collapsed band runs no timer, and expanded again it draws a note still within its life and animates again', async ($, on) => {
+test('a collapsed band runs no timer, and expanded again it draws a note still within its life and animates again', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
   const clock = mock.clock(on, { now: T0 })
   w.judge = async () => {
@@ -299,7 +299,7 @@ test('a guard that stops a call is shown with the lesson\'s name, in the guard\'
   }
 })
 
-test('a failure, its fix, the lesson owed and the lesson recorded walk the track, and owed stays until settled', async ($, on) => {
+test('a failure, its fix, the lesson owed and the lesson recorded walk the track, and owed stays until settled', { timeoutMs: 30000 }, async ($, on) => {
   const surface = 'terminal'
   const w = world(on, { COMPOUND_PROMPT_MIN_CHARS: '100000' })
   const clock = mock.clock(on, { now: T0 })
@@ -673,7 +673,7 @@ test('a lesson the CLI cannot show says why, logs no error, and Refresh asks aga
   }
 })
 
-test('the all-lessons view lists every lesson and skill by level; each opens, and back returns to the list, then the dashboard', async ($, on) => {
+test('the all-lessons view lists every lesson and skill by level; each opens, and back returns to the list, then the dashboard', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on, { COMPOUND_PROMPT_MIN_CHARS: '100000' })
   const clock = mock.clock(on, { now: T0 })
   w.show = SHOWN
@@ -728,7 +728,7 @@ test('the all-lessons view lists every lesson and skill by level; each opens, an
   }
 })
 
-test('no row of any view is wider than the pane at 30, 40, 60 and 100 columns, and every key is in the first rows', async ($, on) => {
+test('no row of any view is wider than the pane at 30, 40, 60 and 100 columns, and every key is in the first rows', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on, { COMPOUND_PROMPT_MIN_CHARS: '100000' })
   mock.clock(on, { now: T0 })
   w.show = SHOWN
@@ -878,7 +878,7 @@ test('a lesson recorded settles the band and the status entry, however the comma
   await ui.unmount()
 })
 
-test('a lesson declined settles them too: after another command in the same call, from a subagent, and from a terminal', async ($, on) => {
+test('a lesson declined settles them too: after another command in the same call, from a subagent, and from a terminal', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on, { COMPOUND_PROMPT_MIN_CHARS: '100000' })
   const clock = mock.clock(on, { now: T0 })
   const ui = await $.ui.mount({ plugin: 'compound', surface: 'terminal', component: 'AbovePrompt', props: BAND })

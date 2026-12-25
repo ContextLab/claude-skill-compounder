@@ -150,7 +150,7 @@ test('once a refused call is sent again unchanged, the lesson\'s pattern stops n
   expect(both).not.toContain('lesson=macos-no-timeout')
 })
 
-test('a refused call sent again after another call is no override: the pattern keeps stopping new calls', async ($, on) => {
+test('a refused call sent again after another call is no override: the pattern keeps stopping new calls', { timeoutMs: 30000 }, async ($, on) => {
   const w = world(on)
   w.hits = command => (command.includes('timeout') ? [{ ...NOTE, name: 'macos-no-timeout' }] : [])
   expect(denied(await $.tool.call({ tool: 'Bash', command: 'timeout 5 make' }))).toContain('macos-no-timeout')

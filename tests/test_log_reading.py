@@ -86,5 +86,20 @@ class LogReadingTest(unittest.TestCase):
         self.assertEqual([one["id"] for one in got], ["c1", "in-3"])
 
 
+    def test_what_a_lesson_is_counted_for_is_what_the_whole_log_says(self):
+        every, some = self.cli.read_events()[0], self.cli.read_events("type", self.cli.COUNT_TYPES)[0]
+        self.assertLess(len(some), len(every))
+        items = [{"name": name, "level": "user", "kind": "lesson", "path": "/x/" + name} for name in ("one", "two", "learn")]
+        self.assertEqual(self.cli.tally(some, items, "/work/x"), self.cli.tally(every, items, "/work/x"))
+        self.assertGreater(sum(sum(counts.values()) for counts, _recalls in self.cli.tally(every, items, "/work/x")), 0)
+
+    def test_the_index_and_met_read_every_type_they_ask_about(self):
+        every = self.cli.read_events()[0]
+        self.assertEqual([e for e in self.cli.read_events("type", ["learn"])[0] if e["type"] == "learn"],
+                         [e for e in every if e["type"] == "learn"])
+        self.assertEqual([e for e in self.cli.read_events("type", ["met", "capture"])[0] if e["type"] in ("met", "capture")],
+                         [e for e in every if e["type"] in ("met", "capture")])
+
+
 if __name__ == "__main__":
     unittest.main()
