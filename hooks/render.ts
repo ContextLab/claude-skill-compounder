@@ -408,11 +408,13 @@ export function stallsAllowed(verb: string): number {
   return verb === 'check' ? 2 : 1
 }
 
-// When a question the judge has not answered is put a second time, in milliseconds: at half
-// its limit, and after 5 s at most. Nearly every answer comes within 5 s (95% of 1,414), and
-// a call that has not answered by 10 s hangs, while one made beside it is answered.
-export function askAgainAfter(limitMs: number): number {
-  return Math.min(5000, Math.floor(limitMs / 2))
+// When a question the judge has not answered is put again, in milliseconds after the first:
+// at half its limit, and after 5 s at most, and once more as long after that when the limit
+// leaves the third call as much time. Nearly every answer comes within 5 s (95% of 1,414). One
+// call in seven hangs, while one made beside it is answered; of 111 second calls 12 hung too.
+export function askAgainAt(limitMs: number): number[] {
+  const step = Math.min(5000, Math.floor(limitMs / 2))
+  return [step, 2 * step].filter(at => at + step <= limitMs)
 }
 
 // `$.process.run` rejects both for a child it could not start and for one it killed at its

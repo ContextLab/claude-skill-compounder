@@ -252,7 +252,7 @@ EVENT LOG
                                                        for them, which were dropped
                                     tries    int       how many times the model was asked,
                                                        when a first call that did not
-                                                       answer was followed by a second
+                                                       answer was followed by others
                                     memo*    bool      reuse: the verdict was taken from
                                                        the memo and no model was asked
                                                        (`ms` is then 0)

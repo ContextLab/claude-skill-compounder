@@ -1083,9 +1083,11 @@ A `find WORDS` that a person runs gives the prompt log 20 s.
 
 A question to the model ends at `COMPOUND_JUDGE_TIMEOUT`. Some calls hang and answer at no
 limit, while a call made beside them is answered, so a question still open at half that
-limit, and after 5 s at most, is put a second time. The first answer of the two is taken and the
-other call is cut. Nothing waits longer than the one limit. A call that fails outright (an
-API error) is not repeated. The `judge` event of a question put twice carries `tries: 2`.
+limit, and after 5 s at most, is put a second time, and a third time as long after that when the
+limit leaves the third call as much time (at 15 s and more). The first answer is taken and the
+other calls are cut. Nothing waits longer than the one limit. A call that fails outright (an
+API error) is not repeated. The `judge` event of a question put more than once carries
+`tries`, the number of calls.
 
 A failure of a CLI call (a timeout, or an exit status the mod does not expect) is logged
 as an `error` once per session for each distinct subcommand and message.
@@ -1959,7 +1961,7 @@ in a terminal it is dropped at the session's next typed prompt or when the minut
   whatever the answer: `moment` (`reuse`, `recall` or `fix`), `verdict` (`named`,
   `nothing` or `not-substantial` for reuse; `named` or `none` for recall; `fix`, `known`
   or `none` for a fix; `unanswered` or `unreadable` for any), `ms` (the milliseconds the
-  model call took), and where there are any `tries` (2 when the question was put twice),
+  model call took), and where there are any `tries` (2 or 3, when the question was put again),
   `named`, `reason`, `tool`, `prompt_id` and
   `unquoted` (reuse: how many names the answer gave without words of the prompt). A
   reuse verdict taken from the memo writes one too, with `memo: true` and `ms` 0, and
@@ -2165,7 +2167,7 @@ A value of the wrong shape (not a whole number where one is expected) is the def
 | `COMPOUND_PLATFORM` | this machine's | CLI | The platform a lesson's `platform` is held against: `darwin`, `linux`, `windows`. Resolved like `COMPOUND_RECUR_LIMIT`. For tests, and for a machine the CLI names wrongly. |
 | `COMPOUND_SHELL` | the file name of `CLAUDE_CODE_SHELL`, else of `SHELL` | CLI | The shell a lesson's `shell` is held against (`zsh`, `bash`), when the Bash tool's shell is not the one inferred. Resolved like `COMPOUND_RECUR_LIMIT`. |
 | `COMPOUND_MODEL` | `haiku` | mod | The model that answers the mod's three questions: an alias or a model id. |
-| `COMPOUND_JUDGE_TIMEOUT` | 10 | mod | Seconds to wait for that model's answer. A question still open at half of it, and after 5 s at most, is put a second time (see "The model's time"). |
+| `COMPOUND_JUDGE_TIMEOUT` | 10 | mod | Seconds to wait for that model's answer. A question still open at half of it, and after 5 s at most, is put a second time, and from a limit of 15 s a third time (see "The model's time"). |
 | `COMPOUND_BIN` | `compound` on `PATH` | mod | The CLI the mod runs when the package holds no `bin/compound` of its own. |
 | `COMPOUND_HOME` | `<claude dir>/compound` | mod, CLI, installer | The user level's root: user lessons, the event log, the claims, the memo, the install record, the switch file `disabled.json`, and the clone `install.sh` makes. |
 | `COMPOUND_CLAUDE_DIR` | `~/.claude` | mod, CLI, installer | The Claude Code directory: `settings.json` and the user skills. `install.sh` reads it only for the default of `COMPOUND_HOME`. |

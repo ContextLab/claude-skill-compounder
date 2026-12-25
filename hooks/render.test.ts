@@ -3,7 +3,7 @@ import {
   AGAIN, callText, candidateText, captureContext, changesStore, cliCall, digest, errorReport, errorStatus, FIX_ATTEMPTS, guarded, guardReason, heldStep,
   inputOf, isCommand, judged, knownContext, NOTE_RULE, owedStatus, quotedNote, recallContext, reusable, reuseContext, reuseStatus, simpleCommands, toast,
   promotedText, stopDebt, stopNudge, stopStrengthen, unsettledContext, turnAfterCall, turnAfterPrompt, turnAfterStop, typedByUser, userOrigin, worthChecking,
-  BUDGET, ranOut, refusal, repeatDue, repeatKey, repeatStatus, reportsEvents, shellError, shellFailure, storeNews, usedStatus,
+  askAgainAt, BUDGET, ranOut, refusal, repeatDue, repeatKey, repeatStatus, reportsEvents, shellError, shellFailure, storeNews, usedStatus,
   type Held, mentionsCli, bareRetry, betweenLine, BETWEEN_MAX, ranBetween, errorKey, repeatRecallContext, insightContext, INSIGHT_RULE,
 } from './render'
 import type { Earlier, Event, Insight, Item } from './store'
@@ -755,4 +755,12 @@ test('a bare retry is the held call itself, the same tool, with nothing run betw
   // Something ran between: whether it explains the success is the judge's to say.
   expect(bareRetry({ ...held, between: ['Bash: brew install curl'] }, 'Bash', 'curl -fsS https://x.example')).toBe(false)
   expect(bareRetry({ ...held, skipped: 2 }, 'Bash', 'curl -fsS https://x.example')).toBe(false)
+})
+
+test('a question to the model is put again at half its limit, after 5 s at most, and a third time when there is as much time left', async () => {
+  expect(askAgainAt(20000)).toEqual([5000, 10000])
+  expect(askAgainAt(15000)).toEqual([5000, 10000])
+  expect(askAgainAt(12000)).toEqual([5000])
+  expect(askAgainAt(10000)).toEqual([5000])
+  expect(askAgainAt(4000)).toEqual([2000])
 })

@@ -194,6 +194,36 @@ test('a call the API refuses is not asked again: it did not hang', async ($, on)
   expect(of(w, 'judge').map(e => [e.verdict, e.reason])).toEqual([['unanswered', 'api-error']])
 })
 
+test('two calls that hang and a limit with time for a third: it is made, and its answer is used', { timeoutMs: 30000 }, async ($, on) => {
+  const w = world(on, { COMPOUND_JUDGE_TIMEOUT: '20' })
+  const clock = timed(w, on)
+  w.model = n => (n <= 2 ? 'hang' : '{"name":"no-rm-rf"}')
+  const call = $.tool.call({ tool: 'Bash', command: './deploy.sh' })
+  await clock.advance(5000)
+  expect(w.asked).toBe(2)
+  await clock.advance(4900)
+  expect(w.asked).toBe(2)
+  await clock.advance(200)
+  const told = await call
+  expect(w.asked).toBe(3)
+  expect(w.cut).toBe(2)
+  expect(JSON.stringify(told.context ?? [])).toContain('no-rm-rf')
+  expect(of(w, 'judge').map(e => [e.verdict, e.tries])).toEqual([['named', 3]])
+  expect(of(w, 'error')).toEqual([])
+})
+
+test('three calls that all hang end at the one limit, and one error says so', { timeoutMs: 30000 }, async ($, on) => {
+  const w = world(on, { COMPOUND_JUDGE_TIMEOUT: '20' })
+  const clock = timed(w, on)
+  w.model = () => 'hang'
+  const call = $.tool.call({ tool: 'Bash', command: './deploy.sh' })
+  for (let n = 0; n < 4; n += 1) await clock.advance(5000)
+  await call
+  expect(w.asked).toBe(3)
+  expect(of(w, 'judge').map(e => [e.verdict, e.reason, e.tries])).toEqual([['unanswered', 'no answer within 20 s, asked 3 times', 3]])
+  expect(of(w, 'error').map(e => e.where)).toEqual(['recall.judge'])
+})
+
 test('a longer COMPOUND_JUDGE_TIMEOUT does not put the second call off: it is made after 5 s at most', async ($, on) => {
   const w = world(on, { COMPOUND_JUDGE_TIMEOUT: '20' })
   const clock = timed(w, on)

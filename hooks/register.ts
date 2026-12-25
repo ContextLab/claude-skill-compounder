@@ -4,7 +4,7 @@ import type { CompoundBand, CompoundBoard, CompoundBusyKind } from '../types'
 import { isOff, isQuiet, knobsFrom, type Knobs } from './knobs'
 import { fixPrompt, parseFix, parseRecall, parseReuse, recallPrompt, reusePrompt } from './judge'
 import {
-  askAgainAfter, bareRetry, betweenLine, BUDGET, callText, candidateText, captureContext, changesStore, cliCall, digest, errorKey, errorReport, errorStatus, FIX_ATTEMPTS, guarded, guardReason, GUARD_STOPS, mentionsCli, ranBetween,
+  askAgainAt, bareRetry, betweenLine, BUDGET, callText, candidateText, captureContext, changesStore, cliCall, digest, errorKey, errorReport, errorStatus, FIX_ATTEMPTS, guarded, guardReason, GUARD_STOPS, mentionsCli, ranBetween,
   sameCall, soleCli, soleCliShape,
   heldStep, indexContext, inputOf, isCommand, judged, knownContext, mayRunScript, newsKey, owedStatus, promotedText, ranOut, recallContext, refusal, repeatDue, repeatRecallContext, repeatKey, repeatStatus, reportsEvents, reusable,
   resembles, reuseContext, reuseStatus, ruleRefusal, shellError, shellFailure, stopDebt, stopEvidence, stopNudge, stopStrengthen, stallsAllowed, storeNews, toast, turnAfterCall, turnAfterPrompt, turnAfterStop, typedByUser,
@@ -885,46 +885,50 @@ async function ruled($: EngineInterface, moment: 'reuse' | 'recall' | 'fix', ver
 // One question to the judge model, bounded by COMPOUND_JUDGE_TIMEOUT. Never rejects.
 //
 // Some model calls hang: they answer at no limit, while one made beside them is answered. So
-// a question that is still open after `askAgainAfter` is put a second time, beside the first,
-// and the first answer of the two is taken; the other call is cut. Both end at the one limit,
-// so nothing waits longer than it did. A call that fails outright did not hang, and is not
-// repeated.
+// a question that is still open is put again beside the first at each of `askAgainAt`, and
+// the first answer is taken; the other calls are cut. All end at the one limit, so nothing
+// waits longer than it did. A call that fails outright did not hang, and is not repeated.
 async function ask($: EngineInterface, prompt: string, k: Knobs): Promise<Reply> {
   const began = Date.now()
   const limit = k.judgeTimeoutMs
-  const wait = askAgainAfter(limit)
   const stop = new AbortController()
-  let again = false
+  const timers: Timer[] = []
+  let tries = 0
+  const asked = () => (tries === 1 ? '' : tries === 2 ? ', asked twice' : `, asked ${tries} times`)
   const put = async (timeoutMs: number): Promise<Reply> => {
     try {
       const r = await $.model.complete({ model: k.model, prompt, timeoutMs, maxTokens: 400 }, { signal: stop.signal })
       if (r.isAnswered) return { text: r.text, ms: Date.now() - began, reason: '' }
-      return { text: undefined, ms: Date.now() - began, reason: r.reason === 'aborted' ? `no answer within ${limit / 1000} s${again ? ', asked twice' : ''}` : r.reason }
+      return { text: undefined, ms: Date.now() - began, reason: r.reason === 'aborted' ? `no answer within ${limit / 1000} s${asked()}` : r.reason }
     } catch (err) {
       return { text: undefined, ms: Date.now() - began, reason: said(err) }
     }
   }
-  let timer: Timer | undefined
   try {
-    const first = put(limit)
-    const second = new Promise<Reply>(resolve => {
-      try {
-        timer = $.clock.after(wait, () => {
-          again = true
-          void put(limit - wait).then(resolve)
+    const reply = await new Promise<Reply>(resolve => {
+      // The calls that ended without an answer, by their number: the first one's reason is told.
+      const failed: Reply[] = []
+      let ended = 0
+      const start = (timeoutMs: number): void => {
+        const nth = tries
+        tries += 1
+        void put(timeoutMs).then(one => {
+          if (one.text !== undefined) return resolve(one)
+          failed[nth] = one
+          ended += 1
+          if (ended === tries) resolve(failed[0] ?? one)
         })
+      }
+      start(limit)
+      try {
+        for (const at of askAgainAt(limit)) timers.push($.clock.after(at, () => start(limit - at)))
       } catch {
-        // No timer, no second call: the first one stands alone.
+        // No timer, no further call: the first one stands alone.
       }
     })
-    let reply = await Promise.race([first, second])
-    if (again && reply.text === undefined) {
-      const both = await Promise.all([first, second])
-      reply = both.find(r => r.text !== undefined) ?? both[0]
-    }
-    return again ? { ...reply, tries: 2 } : reply
+    return tries > 1 ? { ...reply, tries } : reply
   } finally {
-    timer?.cancel()
+    for (const timer of timers) timer.cancel()
     stop.abort()
   }
 }
